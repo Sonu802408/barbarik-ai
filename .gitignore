@@ -16,9 +16,9 @@ venv/
 *.db
 *.sqlite
 *.sqlite3
-backend/data/
-backend/storage/
-storage/
+/backend/data/
+/backend/storage/
+/storage/
 .pytest_tmp/
 
 # Node / Frontend
