@@ -23,6 +23,7 @@ from app.schemas.gadget_engine import (
     CompareAlternativesRequest,
     CreateProjectFromAnalysisRequest,
     ENGINEERING_DOMAINS,
+    FollowUpChatRequest,
     GadgetAnalysisListResponse,
     GadgetAnalysisOut,
     GadgetAnalyzeRequest,
