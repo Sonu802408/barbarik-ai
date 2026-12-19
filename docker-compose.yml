@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: barbarik-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: barbarik
+      POSTGRES_PASSWORD: barbarik_dev_password
+      POSTGRES_DB: barbarik_ai
+    ports:
+      - "5432:5432"
+    volumes:
+      - barbarik_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U barbarik -d barbarik_ai"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  barbarik_pg_data:

@@ -1,0 +1,17 @@
+.git
+.env
+backend/.env
+frontend/.env
+frontend/node_modules
+frontend/dist
+backend/data
+backend/storage
+storage
+.pytest_cache
+.pytest_tmp
+__pycache__
+*.pyc
+*.db
+*.sqlite
+*.sqlite3
+*.log
