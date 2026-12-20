@@ -23,6 +23,7 @@ from app.services.laptop_control_service import LaptopControlService
 from app.services.memory_service import MemoryService
 from app.services.multimodal_research_service import MultimodalResearchService
 from app.services.precision_engines import PrecisionEngines
+from app.services.project_context_service import ProjectContextService
 from app.services.project_service import ProjectService
 from app.services.web_knowledge_service import WebKnowledgeService
 from app.services.workspace_service import WorkspaceService
@@ -204,7 +205,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "get", "create", "update", "add_component", "run_pipeline", "save_memory", "search_kb"],
+                    "enum": ["list", "get", "create", "update", "add_component", "run_pipeline", "save_memory", "save_relationship", "search_kb"],
                 },
                 "project_id": {"type": "string", "description": "Project UUID or project name (defaults to active project)"},
                 "name": {"type": "string"},
@@ -259,7 +260,7 @@ _TOOL_INTENT_RE = re.compile(
     r"html|css|react|python|node|javascript|code|script|debug|test|api|security|scan|vulnerability|"
     r"file|folder|directory|workspace|read|write|edit|create|build|generate|make|banao|bana|"
     r"3d|obj|stl|gltf|glb|lamp|mesh|model|image|photo|poster|picture|diagram|audio|sound|wav|melody|"
-    r"project|component|bom|pipeline|memory|remember|save|knowledge|"
+    r"project|component|bom|pipeline|memory|remember|save|knowledge|yaad|papa|mummy|mother|father|brother|sister|bhai|behen|"
     r"laptop|computer|pc|system|battery|ram|cpu|disk|storage|drive|volume|sound|brightness|screen|"
     r"screenshot|snap|lock|open|launch|khol|chala|band|process|task|chrome|edge|notepad|vscode|settings|wifi|bluetooth)\b)",
     re.IGNORECASE,
@@ -754,6 +755,14 @@ class AgentBrainService:
 
                 if p_act == "search_kb":
                     return _search_engineering_kb(str(args.get("query") or "")), True
+
+                if p_act == "save_relationship":
+                    return ProjectContextService.save_social_relationship(
+                        user_id=user.id,
+                        person_name=str(args.get("name") or ""),
+                        relationship_role=str(args.get("category") or args.get("goal") or "Family / Friend"),
+                        notes=str(args.get("description") or ""),
+                    ), True
 
             # --- 9. Laptop Control ---
             if name == "laptop_control":

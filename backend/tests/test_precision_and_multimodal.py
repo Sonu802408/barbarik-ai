@@ -260,3 +260,12 @@ def test_fast_stream_routing_persona_and_laptop_control() -> None:
         assert isinstance(sys_info.get("disks"), list)
     else:
         assert sys_info.get("bridge_required") is True
+
+    from app.services.project_context_service import ProjectContextService
+
+    saved_rel = ProjectContextService.save_social_relationship(
+        "user-rel-test", "Rajesh", "Papa", "Treat with warm respect"
+    )
+    assert saved_rel["saved"] is True
+    social_block = ProjectContextService.get_social_profile_block("user-rel-test")
+    assert "Rajesh (Papa)" in social_block
