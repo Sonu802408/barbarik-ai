@@ -1,7 +1,6 @@
 /**
- * Female Voice Assistant Engine (Speech-to-Text + Female Text-to-Speech)
- * Handles live microphone recognition, Hinglish/Hindi/English detection,
- * markdown-to-speech cleaning, and priority female voice selection.
+ * Female Voice Assistant Engine (Speech-to-Text, Natural Fast Female TTS,
+ * Real-Time Barge-In Interruption, Boss Spectral Voice ID, and Room-Aware Filter)
  */
 
 export type VoiceInputLang = "en-IN" | "hi-IN" | "en-US";
@@ -12,6 +11,22 @@ export interface FemaleVoiceOption {
   lang: string;
   voice: SpeechSynthesisVoice;
 }
+
+export interface BossVoiceProfile {
+  vector: number[];
+  centroidHz: number;
+  rmsBaseline: number;
+  samplesCount: number;
+  enrolledAt: string;
+}
+
+export interface AmbientDecision {
+  action: "respond" | "ambient_observe" | "ignore_noise";
+  speakerLabel: "Boss" | "Other Person";
+  reason: string;
+}
+
+const BOSS_VOICEPRINT_STORAGE_KEY = "barbarik_boss_voiceprint";
 
 const MALE_VOICE_KEYWORDS = [
   "david",
@@ -88,7 +103,16 @@ const FEMALE_PRIORITY_ENGLISH = [
 ];
 
 const HINGLISH_HINT_RE =
-  /\b(kya|kaise|kyu|kyon|bhai|yaar|bata|batao|samjha|karo|karna|chahiye|bana|banao|mera|meri|mere|tera|teri|hai|hain|nahi|nhi|haan|han|sun|bolo|bol|awaj|ladki|kar|raha|rahi|hoon|hun|aap|tum|acha|accha|theek|thik)\b/i;
+  /\b(kya|kaise|kyu|kyon|bhai|yaar|bata|batao|samjha|karo|karna|chahiye|bana|banao|mera|meri|mere|tera|teri|hai|hain|nahi|nhi|haan|han|sun|bolo|bol|awaj|ladki|kar|raha|rahi|hoon|hun|aap|tum|acha|accha|theek|thik|boss|sonu)\b/i;
+
+const WAKE_OR_DIRECT_ADDRESS_RE =
+  /\b(barbarik|sonu|boss|hey|hello|suno|sun na|ok ai|sun|madam|laptop|computer|volume|brightness|battery|screenshot|open|kholo|khol|banao|create|project|ram|cpu|disk)\b/i;
+
+const THIRD_PARTY_CHATTER_RE =
+  /\b(bhai|bro|mummy|papa|didi|bhaiya|sir|mam|uncle|aunty|rahul|amit|rohit|aman|ankit|priya|neha|vikas|pooja|arjun)\b/i;
+
+const INTERRUPT_CMD_RE =
+  /\b(stop|ruko|wait|chup|bas|pause|band|sun|suno|sonu|boss|hello|hey|barbarik)\b/i;
 
 function isMaleVoice(name: string): boolean {
   const lower = name.toLowerCase();
@@ -183,18 +207,12 @@ export function cleanTextForSpeech(markdown: string): string {
   if (!markdown) return "";
   let text = markdown;
 
-  // Replace fenced code blocks with a brief spoken note instead of reading syntax
   text = text.replace(/```[\s\S]*?```/g, " Code snippet workspace mein tayyar hai. ");
-  // Remove inline code backticks while keeping identifiers readable
   text = text.replace(/`([^`]+)`/g, "$1");
-  // Convert markdown links [label](url) -> label
   text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, "$1");
-  // Remove raw URLs
   text = text.replace(/https?:\/\/\S+/g, "");
-  // Remove LaTeX math delimiters
   text = text.replace(/\$\$[\s\S]*?\$\$/g, " formula ");
   text = text.replace(/\$([^$]+)\$/g, "$1");
-  // Strip markdown headers, blockquotes, bold/italic, list markers, table pipes, emojis
   text = text.replace(/^#{1,6}\s+/gm, "");
   text = text.replace(/^>\s?/gm, "");
   text = text.replace(/[*_~]+/g, "");
@@ -202,7 +220,6 @@ export function cleanTextForSpeech(markdown: string): string {
   text = text.replace(/\|/g, ", ");
   text = text.replace(/[—–·]+/g, ", ");
   text = text.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F]/gu, " ");
-  // Collapse whitespace
   text = text.replace(/\s+/g, " ").trim();
   return text;
 }
@@ -247,6 +264,26 @@ function splitIntoSpeechChunks(text: string, maxLen = 190): string[] {
 }
 
 let activeSpeechSessionId = 0;
+let activeSpokenText = "";
+
+export function getActiveSpokenText(): string {
+  return activeSpokenText;
+}
+
+export function isEchoOfCurrentSpeech(heardText: string, spokenText = activeSpokenText): boolean {
+  const cleanHeard = heardText.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, " ").trim();
+  if (!cleanHeard) return true;
+  if (INTERRUPT_CMD_RE.test(cleanHeard) && cleanHeard.split(/\s+/).length <= 3) {
+    return false;
+  }
+  if (!spokenText) return false;
+  const cleanSpoken = spokenText.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, " ");
+  const heardWords = cleanHeard.split(/\s+/).filter((w) => w.length >= 2);
+  if (heardWords.length === 0) return true;
+  const spokenSet = new Set(cleanSpoken.split(/\s+/));
+  const overlap = heardWords.filter((w) => spokenSet.has(w)).length;
+  return overlap / heardWords.length >= 0.65;
+}
 
 export function primeSpeechSynthesis(): void {
   if (!isSpeechSynthesisSupported()) return;
@@ -262,6 +299,7 @@ export function primeSpeechSynthesis(): void {
 
 export function stopSpeaking(): void {
   activeSpeechSessionId += 1;
+  activeSpokenText = "";
   if (isSpeechSynthesisSupported()) {
     window.speechSynthesis.cancel();
   }
@@ -271,6 +309,7 @@ export function speakAsFemale(
   text: string,
   options?: {
     preferredVoiceURI?: string;
+    rate?: number;
     onStart?: () => void;
     onEnd?: () => void;
     onError?: () => void;
@@ -289,10 +328,12 @@ export function speakAsFemale(
 
   activeSpeechSessionId += 1;
   const sessionId = activeSpeechSessionId;
+  activeSpokenText = speakable;
   window.speechSynthesis.cancel();
 
   const chunks = splitIntoSpeechChunks(speakable);
   if (chunks.length === 0) {
+    activeSpokenText = "";
     options?.onEnd?.();
     return;
   }
@@ -305,6 +346,7 @@ export function speakAsFemale(
       voice.name.toLowerCase().includes("neural") ||
       voice.name.toLowerCase().includes("google")
     : false;
+  const targetRate = Math.max(0.85, Math.min(1.6, options?.rate ?? 1.18));
 
   let index = 0;
   let started = false;
@@ -312,6 +354,7 @@ export function speakAsFemale(
   const speakNext = () => {
     if (sessionId !== activeSpeechSessionId) return;
     if (index >= chunks.length) {
+      activeSpokenText = "";
       options?.onEnd?.();
       return;
     }
@@ -322,9 +365,8 @@ export function speakAsFemale(
     } else {
       utterance.lang = isHindiLike ? "hi-IN" : "en-IN";
     }
-    // Warm, natural human female pitch & comfortable unhurried cadence
     utterance.pitch = isNeural ? 1.03 : isKnownFemale ? 1.07 : 1.18;
-    utterance.rate = isNeural ? 0.99 : 0.97;
+    utterance.rate = targetRate;
     utterance.volume = 1.0;
 
     utterance.onstart = () => {
@@ -341,6 +383,7 @@ export function speakAsFemale(
     };
     utterance.onerror = () => {
       if (sessionId !== activeSpeechSessionId) return;
+      activeSpokenText = "";
       options?.onEnd?.();
     };
 
@@ -348,12 +391,265 @@ export function speakAsFemale(
     window.speechSynthesis.resume();
   };
 
-  // Allow Web Speech API cancel() queue to flush cleanly before speaking new session
   setTimeout(() => {
     if (sessionId === activeSpeechSessionId) {
       speakNext();
     }
-  }, 45);
+  }, 40);
+}
+
+// --- Boss Voice ID (Web Audio Spectral Voiceprint) ---
+
+function extractAcousticFeatures(freqBins: Uint8Array, sampleRate: number) {
+  const binCount = freqBins.length;
+  const nyquist = sampleRate / 2;
+  const hzPerBin = nyquist / binCount;
+
+  const bands = [
+    [85, 255],
+    [255, 500],
+    [500, 1000],
+    [1000, 2000],
+    [2000, 3800],
+    [3800, 6500],
+  ];
+
+  const bandEnergy = new Array<number>(bands.length).fill(0);
+  let weightedFreqSum = 0;
+  let totalMag = 0;
+
+  for (let i = 1; i < binCount; i += 1) {
+    const hz = i * hzPerBin;
+    if (hz < 80 || hz > 6500) continue;
+    const mag = freqBins[i];
+    weightedFreqSum += hz * mag;
+    totalMag += mag;
+    for (let b = 0; b < bands.length; b += 1) {
+      if (hz >= bands[b][0] && hz < bands[b][1]) {
+        bandEnergy[b] += mag;
+        break;
+      }
+    }
+  }
+
+  const norm = Math.sqrt(bandEnergy.reduce((acc, v) => acc + v * v, 0)) || 1;
+  const vector = bandEnergy.map((v) => v / norm);
+  const centroidHz = totalMag > 0 ? weightedFreqSum / totalMag : 0;
+  return { vector, centroidHz };
+}
+
+function cosineSimilarity(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  let dot = 0;
+  let ma = 0;
+  let mb = 0;
+  for (let i = 0; i < len; i += 1) {
+    dot += a[i] * b[i];
+    ma += a[i] * a[i];
+    mb += b[i] * b[i];
+  }
+  const denom = Math.sqrt(ma) * Math.sqrt(mb);
+  return denom > 0 ? dot / denom : 0;
+}
+
+export function getSavedBossVoiceProfile(): BossVoiceProfile | null {
+  try {
+    const raw = localStorage.getItem(BOSS_VOICEPRINT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as BossVoiceProfile;
+    if (Array.isArray(parsed.vector) && parsed.vector.length > 0) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearBossVoiceProfile(): void {
+  localStorage.removeItem(BOSS_VOICEPRINT_STORAGE_KEY);
+}
+
+export async function enrollBossVoice(
+  onProgress?: (percent: number) => void
+): Promise<BossVoiceProfile> {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioCtx();
+  const source = ctx.createMediaStreamSource(stream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 2048;
+  source.connect(analyser);
+
+  const freqData = new Uint8Array(analyser.frequencyBinCount);
+  const timeData = new Uint8Array(analyser.fftSize);
+  const vectors: number[][] = [];
+  const centroids: number[] = [];
+  const rmsValues: number[] = [];
+
+  try {
+    const totalMs = 3600;
+    const stepMs = 75;
+    const steps = Math.floor(totalMs / stepMs);
+
+    for (let s = 0; s < steps; s += 1) {
+      await new Promise((r) => setTimeout(r, stepMs));
+      analyser.getByteTimeDomainData(timeData);
+      let sq = 0;
+      for (let i = 0; i < timeData.length; i += 1) {
+        const centered = (timeData[i] - 128) / 128;
+        sq += centered * centered;
+      }
+      const rms = Math.sqrt(sq / timeData.length);
+      if (rms > 0.015) {
+        analyser.getByteFrequencyData(freqData);
+        const feat = extractAcousticFeatures(freqData, ctx.sampleRate);
+        if (feat.centroidHz > 120) {
+          vectors.push(feat.vector);
+          centroids.push(feat.centroidHz);
+          rmsValues.push(rms);
+        }
+      }
+      onProgress?.(Math.min(100, Math.round(((s + 1) / steps) * 100)));
+    }
+
+    if (vectors.length < 6) {
+      throw new Error("Aapki awaz clear record nahi hui — mic ke paas 3-4 second bol kar dubara try karein.");
+    }
+
+    const avgVec = new Array<number>(vectors[0].length).fill(0);
+    for (const v of vectors) {
+      for (let i = 0; i < avgVec.length; i += 1) avgVec[i] += v[i];
+    }
+    const norm = Math.sqrt(avgVec.reduce((acc, v) => acc + v * v, 0)) || 1;
+    const normalized = avgVec.map((v) => v / norm);
+    const avgCentroid = centroids.reduce((a, b) => a + b, 0) / centroids.length;
+    const avgRms = rmsValues.reduce((a, b) => a + b, 0) / rmsValues.length;
+
+    const profile: BossVoiceProfile = {
+      vector: normalized,
+      centroidHz: Math.round(avgCentroid),
+      rmsBaseline: Number(avgRms.toFixed(4)),
+      samplesCount: vectors.length,
+      enrolledAt: new Date().toISOString(),
+    };
+    localStorage.setItem(BOSS_VOICEPRINT_STORAGE_KEY, JSON.stringify(profile));
+    return profile;
+  } finally {
+    stream.getTracks().forEach((t) => t.stop());
+    await ctx.close().catch(() => undefined);
+  }
+}
+
+export interface LiveVoiceMatcherHandle {
+  getRecentSimilarity: () => number | null;
+  stop: () => void;
+}
+
+export async function startLiveVoiceMatcher(
+  profile: BossVoiceProfile | null
+): Promise<LiveVoiceMatcherHandle | null> {
+  if (!profile || !navigator.mediaDevices?.getUserMedia) return null;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const ctx = new AudioCtx();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    source.connect(analyser);
+
+    const freqData = new Uint8Array(analyser.frequencyBinCount);
+    const timeData = new Uint8Array(analyser.fftSize);
+    const recentScores: number[] = [];
+
+    const timer = setInterval(() => {
+      analyser.getByteTimeDomainData(timeData);
+      let sq = 0;
+      for (let i = 0; i < timeData.length; i += 1) {
+        const centered = (timeData[i] - 128) / 128;
+        sq += centered * centered;
+      }
+      const rms = Math.sqrt(sq / timeData.length);
+      if (rms > Math.max(0.012, profile.rmsBaseline * 0.3)) {
+        analyser.getByteFrequencyData(freqData);
+        const feat = extractAcousticFeatures(freqData, ctx.sampleRate);
+        if (feat.centroidHz > 120) {
+          const cos = cosineSimilarity(feat.vector, profile.vector);
+          const centroidFactor = Math.max(
+            0,
+            1 - Math.abs(feat.centroidHz - profile.centroidHz) / Math.max(profile.centroidHz, 600)
+          );
+          const score = cos * 0.72 + centroidFactor * 0.28;
+          recentScores.push(score);
+          if (recentScores.length > 18) recentScores.shift();
+        }
+      }
+    }, 90);
+
+    return {
+      getRecentSimilarity: () => {
+        if (recentScores.length === 0) return null;
+        return recentScores.reduce((a, b) => a + b, 0) / recentScores.length;
+      },
+      stop: () => {
+        clearInterval(timer);
+        stream.getTracks().forEach((t) => t.stop());
+        void ctx.close().catch(() => undefined);
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function classifyAmbientSpeech(params: {
+  transcript: string;
+  confidence: number;
+  voiceSimilarity: number | null;
+  hasVoiceProfile: boolean;
+  roomAwareMode: boolean;
+}): AmbientDecision {
+  const clean = params.transcript.trim();
+  const words = clean.split(/\s+/).filter(Boolean);
+
+  if (clean.length < 2 || (params.confidence > 0 && params.confidence < 0.4 && words.length < 2)) {
+    return { action: "ignore_noise", speakerLabel: "Other Person", reason: "Low confidence background sound" };
+  }
+
+  if (!params.roomAwareMode) {
+    return { action: "respond", speakerLabel: "Boss", reason: "Direct talk mode" };
+  }
+
+  const mentionsDirectAddress = WAKE_OR_DIRECT_ADDRESS_RE.test(clean);
+  const soundsLikeOtherPersonChatter = THIRD_PARTY_CHATTER_RE.test(clean) && !mentionsDirectAddress;
+
+  if (soundsLikeOtherPersonChatter) {
+    return {
+      action: "ambient_observe",
+      speakerLabel: "Other Person",
+      reason: "Third-party conversation observed silently",
+    };
+  }
+
+  if (params.hasVoiceProfile && params.voiceSimilarity !== null) {
+    if (params.voiceSimilarity < 0.66 && !mentionsDirectAddress) {
+      return {
+        action: "ambient_observe",
+        speakerLabel: "Other Person",
+        reason: `Voice ID mismatch (${Math.round(params.voiceSimilarity * 100)}%)`,
+      };
+    }
+  }
+
+  return {
+    action: "respond",
+    speakerLabel: "Boss",
+    reason: mentionsDirectAddress ? "Direct address detected" : "Boss voice confirmed",
+  };
 }
 
 export interface SpeechRecognizerHandle {
@@ -364,8 +660,10 @@ export interface SpeechRecognizerHandle {
 export function startVoiceListening(options: {
   lang: VoiceInputLang;
   silenceMs?: number;
+  bargeInMode?: boolean;
   onInterim?: (text: string) => void;
-  onFinal: (transcript: string) => void;
+  onBargeIn?: (text: string) => void;
+  onFinal: (transcript: string, confidence?: number) => void;
   onNoSpeech?: () => void;
   onError?: (message: string, fatal?: boolean) => void;
   onEnd?: () => void;
@@ -378,7 +676,7 @@ export function startVoiceListening(options: {
       maxAlternatives: number;
       onresult: (ev: {
         resultIndex: number;
-        results: ArrayLike<{ isFinal?: boolean } & ArrayLike<{ transcript: string }>>;
+        results: ArrayLike<{ isFinal?: boolean } & ArrayLike<{ transcript: string; confidence?: number }>>;
       }) => void;
       onerror: (ev: { error?: string }) => void;
       onend: () => void;
@@ -393,7 +691,7 @@ export function startVoiceListening(options: {
       maxAlternatives: number;
       onresult: (ev: {
         resultIndex: number;
-        results: ArrayLike<{ isFinal?: boolean } & ArrayLike<{ transcript: string }>>;
+        results: ArrayLike<{ isFinal?: boolean } & ArrayLike<{ transcript: string; confidence?: number }>>;
       }) => void;
       onerror: (ev: { error?: string }) => void;
       onend: () => void;
@@ -418,8 +716,9 @@ export function startVoiceListening(options: {
   rec.interimResults = true;
   rec.maxAlternatives = 1;
 
-  const silenceDelay = options.silenceMs ?? 950;
+  const silenceDelay = options.silenceMs ?? 750;
   let latestTranscript = "";
+  let latestConfidence = 0;
   let deliveredFinal = false;
   let aborted = false;
   let silenceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -436,7 +735,7 @@ export function startVoiceListening(options: {
     const spoken = latestTranscript.trim();
     if (spoken && !deliveredFinal && !aborted) {
       deliveredFinal = true;
-      options.onFinal(spoken);
+      options.onFinal(spoken, latestConfidence);
     }
     try {
       rec.stop();
@@ -447,16 +746,32 @@ export function startVoiceListening(options: {
 
   rec.onresult = (ev) => {
     const parts: string[] = [];
+    let confSum = 0;
+    let confCount = 0;
     for (let i = 0; i < ev.results.length; i += 1) {
-      const t = ev.results[i]?.[0]?.transcript?.trim();
+      const alt = ev.results[i]?.[0];
+      const t = alt?.transcript?.trim();
       if (t) parts.push(t);
+      if (typeof alt?.confidence === "number" && alt.confidence > 0) {
+        confSum += alt.confidence;
+        confCount += 1;
+      }
     }
     const combined = parts.join(" ").trim();
+    const avgConf = confCount > 0 ? confSum / confCount : 0;
+
     if (combined) {
+      if (options.bargeInMode) {
+        if (!isEchoOfCurrentSpeech(combined) && combined.length >= 2) {
+          options.onBargeIn?.(combined);
+        }
+        return;
+      }
+
       latestTranscript = combined;
+      latestConfidence = avgConf;
       options.onInterim?.(combined);
       clearSilenceTimer();
-      // Auto-send immediately after user pauses speaking
       silenceTimer = setTimeout(flushAndStop, silenceDelay);
     }
   };
@@ -465,14 +780,16 @@ export function startVoiceListening(options: {
     const code = ev?.error || "unknown";
     clearSilenceTimer();
     if (code === "no-speech") {
-      if (options.onNoSpeech) {
-        options.onNoSpeech();
-      } else {
-        options.onError?.("Koi awaj sunai nahi di — mic ke paas bolkar dubara try karo.");
+      if (!options.bargeInMode) {
+        if (options.onNoSpeech) {
+          options.onNoSpeech();
+        } else {
+          options.onError?.("Koi awaj sunai nahi di — mic ke paas bolkar dubara try karo.");
+        }
       }
     } else if (code === "not-allowed" || code === "service-not-allowed") {
       options.onError?.("Microphone permission blocked hai — browser me mic allow karo.", true);
-    } else if (code !== "aborted") {
+    } else if (code !== "aborted" && !options.bargeInMode) {
       options.onError?.(`Voice input error: ${code}`, false);
     }
   };
@@ -480,9 +797,9 @@ export function startVoiceListening(options: {
   rec.onend = () => {
     clearSilenceTimer();
     const spoken = latestTranscript.trim();
-    if (spoken && !deliveredFinal && !aborted) {
+    if (!options.bargeInMode && spoken && !deliveredFinal && !aborted) {
       deliveredFinal = true;
-      options.onFinal(spoken);
+      options.onFinal(spoken, latestConfidence);
     }
     options.onEnd?.();
   };

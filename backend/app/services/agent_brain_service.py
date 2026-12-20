@@ -1,4 +1,5 @@
 import json
+import re
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 from sqlalchemy.orm import Session
@@ -18,6 +19,7 @@ from app.schemas.project import (
 from app.services.agent_orchestrator_service import AgentOrchestratorService
 from app.services.electronics_library_service import CURATED_COMPONENTS_SEED
 from app.services.knowledge_service import CURATED_KNOWLEDGE_SEED
+from app.services.laptop_control_service import LaptopControlService
 from app.services.memory_service import MemoryService
 from app.services.multimodal_research_service import MultimodalResearchService
 from app.services.precision_engines import PrecisionEngines
@@ -220,7 +222,60 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "laptop_control",
+        "description": "Inspect or control Boss's Windows laptop on command: system_info (CPU/RAM/battery/disks/Wi-Fi), list_processes, list_directory, open_app (notepad/calc/chrome/edge/code/explorer/settings/wifi_settings/url), set_volume (0-100/mute), set_brightness (5-100), screenshot, lock_screen.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "system_info",
+                        "list_processes",
+                        "list_directory",
+                        "open_app",
+                        "set_volume",
+                        "set_brightness",
+                        "screenshot",
+                        "lock_screen",
+                    ],
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Action parameters: target (for open_app), path (for list_directory), level (0-100 for volume/brightness), mute (bool), limit (int for processes).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
+
+_TOOL_INTENT_RE = re.compile(
+    r"(\d+\s*[\+\-\*\/\^%]\s*\d+|"
+    r"\b(calculate|calc|solve|equation|derivative|integrate|convert|emi|loan|gst|tax|roi|cagr|npv|break[- ]?even|"
+    r"ohm|resistor|capacitor|subnet|cidr|molar|chemistry|physics|forecast|csv|json|sql|database|query|pdf|"
+    r"search|google|internet|online|website|webpage|url|http|weather|mausam|temperature|paper|arxiv|seo|"
+    r"html|css|react|python|node|javascript|code|script|debug|test|api|security|scan|vulnerability|"
+    r"file|folder|directory|workspace|read|write|edit|create|build|generate|make|banao|bana|"
+    r"3d|obj|stl|gltf|glb|lamp|mesh|model|image|photo|poster|picture|diagram|audio|sound|wav|melody|"
+    r"project|component|bom|pipeline|memory|remember|save|knowledge|"
+    r"laptop|computer|pc|system|battery|ram|cpu|disk|storage|drive|volume|sound|brightness|screen|"
+    r"screenshot|snap|lock|open|launch|khol|chala|band|process|task|chrome|edge|notepad|vscode|settings|wifi|bluetooth)\b)",
+    re.IGNORECASE,
+)
+
+
+def _should_use_direct_fast_stream(
+    user_prompt: str,
+    attachments: Optional[List[Dict[str, str]]] = None,
+) -> bool:
+    if attachments:
+        return False
+    cleaned = (user_prompt or "").strip()
+    if not cleaned:
+        return True
+    return not bool(_TOOL_INTENT_RE.search(cleaned))
 
 
 def _resolve_user_project_id(db: Session, user: User, conv: Conversation, raw_ref: str) -> str:
@@ -342,6 +397,11 @@ def _summarize_tool_result(name: str, result: Dict[str, Any], ok: bool) -> str:
         if "name" in result and "status" in result:
             return f"Project '{result['name']}' -> {result['status']}"
         return "Project/KB action completed"
+    if name == "laptop_control":
+        act = result.get("action") or (result.get("command") or {}).get("action") or "laptop"
+        if result.get("bridge_required"):
+            return f"Dispatched '{act}' to Laptop Agent"
+        return f"Laptop {act} executed"
     return "Completed"
 
 
@@ -695,6 +755,24 @@ class AgentBrainService:
                 if p_act == "search_kb":
                     return _search_engineering_kb(str(args.get("query") or "")), True
 
+            # --- 9. Laptop Control ---
+            if name == "laptop_control":
+                act = str(args.get("action") or "system_info").lower()
+                params = dict(args.get("params") or {})
+                res = LaptopControlService.execute(act, params)
+                if res.get("image_base64"):
+                    saved = WorkspaceService.write_binary_attachment(
+                        user_id=user.id,
+                        workspace_id=workspace_id,
+                        filename="laptop_screenshot.png",
+                        base64_data=str(res.pop("image_base64")),
+                    )
+                    res["path"] = saved["path"]
+                    if saved["path"] not in files_changed:
+                        files_changed.append(saved["path"])
+                    _track_media(saved["path"], "screenshot")
+                return res, True
+
             return {"error": f"Unknown tool '{name}'"}, False
         except BarbarikError as exc:
             return {"error": exc.message, "code": exc.code}, False
@@ -721,8 +799,8 @@ class AgentBrainService:
         files_changed: List[str] = []
         media_files: List[Dict[str, str]] = []
 
-        if not provider.supports_tools():
-            yield {"type": "status", "data": {"message": f"Running {provider.provider_name} response..."}}
+        if not provider.supports_tools() or _should_use_direct_fast_stream(user_prompt, attachments):
+            yield {"type": "status", "data": {"message": f"Responding quickly ({provider.provider_name})..."}}
             collected: List[str] = []
             final_provider = provider.provider_name
             final_model = provider.default_model()
@@ -859,6 +937,8 @@ class AgentBrainService:
                         for k, v in tc.arguments.items()
                     },
                 }
+                if tc.name == "laptop_control" and isinstance(result_data, dict) and result_data.get("bridge_required"):
+                    event_record["bridge_command"] = result_data.get("command")
                 tool_events.append(event_record)
                 yield {"type": "tool_result", "data": {**event_record, "result": result_data}}
 

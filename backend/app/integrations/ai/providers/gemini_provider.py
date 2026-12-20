@@ -1,8 +1,32 @@
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List
 
 import httpx
+
+_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_LOOP_CLIENTS: Dict[int, httpx.AsyncClient] = {}
+
+
+@asynccontextmanager
+async def _gemini_http_client(timeout_seconds: float):
+    if httpx.AsyncClient is not _ORIGINAL_ASYNC_CLIENT:
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            yield client
+        return
+
+    loop_id = id(asyncio.get_running_loop())
+    client = _LOOP_CLIENTS.get(loop_id)
+    if client is None or client.is_closed:
+        client = _ORIGINAL_ASYNC_CLIENT(
+            limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+            timeout=timeout_seconds,
+        )
+        _LOOP_CLIENTS[loop_id] = client
+    else:
+        client.timeout = httpx.Timeout(timeout_seconds)
+    yield client
 
 from app.core.exceptions import ServiceUnavailableError
 from app.integrations.ai.base import (
@@ -161,7 +185,7 @@ class GeminiProvider(AIProvider):
 
         for attempt in range(3):
             try:
-                async with httpx.AsyncClient(timeout=attempt_timeout) as client:
+                async with _gemini_http_client(attempt_timeout) as client:
                     response = await client.post(
                         url,
                         headers={"x-goog-api-key": self._api_key},
@@ -244,7 +268,7 @@ class GeminiProvider(AIProvider):
 
         for attempt in range(3):
             try:
-                async with httpx.AsyncClient(timeout=request.timeout_seconds) as client:
+                async with _gemini_http_client(request.timeout_seconds) as client:
                     response = await client.post(
                         url,
                         headers={"x-goog-api-key": self._api_key},
@@ -314,7 +338,7 @@ class GeminiProvider(AIProvider):
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:streamGenerateContent?alt=sse"
         try:
-            async with httpx.AsyncClient(timeout=request.timeout_seconds) as client:
+            async with _gemini_http_client(request.timeout_seconds) as client:
                 async with client.stream(
                     "POST",
                     url,

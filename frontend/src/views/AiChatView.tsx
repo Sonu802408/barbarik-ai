@@ -6,8 +6,10 @@ import {
   Brain,
   Check,
   Copy,
+  Ear,
   Edit3,
   Eraser,
+  Laptop,
   Layers,
   Loader2,
   MessageSquarePlus,
@@ -34,12 +36,24 @@ import { MemoryDrawer } from "../components/MemoryDrawer";
 import { StructuredAnalysisCard } from "../components/StructuredAnalysisCard";
 import { api, ApiError } from "../lib/api";
 import {
+  checkLocalPcAgent,
+  executeOnLocalPcAgent,
+  type PcAgentResult,
+} from "../lib/pcBridge";
+import {
+  classifyAmbientSpeech,
+  clearBossVoiceProfile,
+  enrollBossVoice,
   getFemaleVoices,
+  getSavedBossVoiceProfile,
   primeSpeechSynthesis,
   speakAsFemale,
+  startLiveVoiceMatcher,
   startVoiceListening,
   stopSpeaking,
+  type BossVoiceProfile,
   type FemaleVoiceOption,
+  type LiveVoiceMatcherHandle,
   type SpeechRecognizerHandle,
   type VoiceInputLang,
 } from "../lib/voiceAssistant";
@@ -164,6 +178,23 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   const [selectedVoiceURI, setSelectedVoiceURI] = useState<string>(
     () => localStorage.getItem("barbarik_female_voice_uri") || ""
   );
+  const [speechRate, setSpeechRate] = useState<number>(() => {
+    const raw = Number(localStorage.getItem("barbarik_voice_rate") || "1.18");
+    return Number.isFinite(raw) && raw >= 0.85 && raw <= 1.6 ? raw : 1.18;
+  });
+  const [roomAwareMode, setRoomAwareMode] = useState<boolean>(
+    () => localStorage.getItem("barbarik_room_aware") !== "false"
+  );
+  const [bossVoiceProfile, setBossVoiceProfile] = useState<BossVoiceProfile | null>(() =>
+    getSavedBossVoiceProfile()
+  );
+  const [enrollingVoice, setEnrollingVoice] = useState(false);
+  const [enrollProgress, setEnrollProgress] = useState(0);
+  const [ambientNotice, setAmbientNotice] = useState<string | null>(null);
+  const [ambientLogs, setAmbientLogs] = useState<Array<{ time: string; speaker: string; text: string }>>([]);
+  const [pcAgentInfo, setPcAgentInfo] = useState<PcAgentResult | null>(null);
+  const [pcResultsByMsgId, setPcResultsByMsgId] = useState<Record<string, PcAgentResult[]>>({});
+  const [showPcSetup, setShowPcSetup] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
@@ -172,6 +203,8 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   const endOfMessagesRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const speechRecRef = useRef<SpeechRecognizerHandle | null>(null);
+  const bargeInRecRef = useRef<SpeechRecognizerHandle | null>(null);
+  const voiceMatcherRef = useRef<LiveVoiceMatcherHandle | null>(null);
   const isSendingRef = useRef(false);
   const isSpeakingRef = useRef(false);
   const isListeningRef = useRef(false);
@@ -179,6 +212,10 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   const voiceCallRef = useRef(voiceCallActive);
   const voiceLangRef = useRef(voiceLang);
   const selectedVoiceURIRef = useRef(selectedVoiceURI);
+  const speechRateRef = useRef(speechRate);
+  const roomAwareRef = useRef(roomAwareMode);
+  const bossVoiceProfileRef = useRef<BossVoiceProfile | null>(bossVoiceProfile);
+  const ambientLogsRef = useRef<Array<{ time: string; speaker: string; text: string }>>([]);
   const sendStreamedPromptRef = useRef<
     ((contentText: string, actionType?: ChatActionType, targetText?: string) => Promise<void>) | null
   >(null);
@@ -211,6 +248,22 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   useEffect(() => {
     selectedVoiceURIRef.current = selectedVoiceURI;
   }, [selectedVoiceURI]);
+
+  useEffect(() => {
+    speechRateRef.current = speechRate;
+  }, [speechRate]);
+
+  useEffect(() => {
+    roomAwareRef.current = roomAwareMode;
+  }, [roomAwareMode]);
+
+  useEffect(() => {
+    bossVoiceProfileRef.current = bossVoiceProfile;
+  }, [bossVoiceProfile]);
+
+  useEffect(() => {
+    void checkLocalPcAgent().then((res) => setPcAgentInfo(res));
+  }, []);
 
   useEffect(() => {
     const refreshVoices = () => {
@@ -250,9 +303,19 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     setIsSpeaking(false);
     setSpeakingMsgId(null);
 
-    if (stopMic && speechRecRef.current) {
-      speechRecRef.current.abort();
-      speechRecRef.current = null;
+    if (stopMic) {
+      if (speechRecRef.current) {
+        speechRecRef.current.abort();
+        speechRecRef.current = null;
+      }
+      if (bargeInRecRef.current) {
+        bargeInRecRef.current.abort();
+        bargeInRecRef.current = null;
+      }
+      if (voiceMatcherRef.current) {
+        voiceMatcherRef.current.stop();
+        voiceMatcherRef.current = null;
+      }
       isListeningRef.current = false;
       setIsListening(false);
       setLiveTranscript("");
@@ -433,31 +496,91 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
   const beginListening = useCallback(() => {
     if (isListeningRef.current || isSendingRef.current || isSpeakingRef.current) return;
+    if (bargeInRecRef.current) {
+      bargeInRecRef.current.abort();
+      bargeInRecRef.current = null;
+    }
     stopSpeaking();
     isSpeakingRef.current = false;
     setIsSpeaking(false);
     setSpeakingMsgId(null);
     setErrorBanner(null);
+    setAmbientNotice(null);
     setLiveTranscript("");
+
+    if (voiceMatcherRef.current) {
+      voiceMatcherRef.current.stop();
+      voiceMatcherRef.current = null;
+    }
+    if (bossVoiceProfileRef.current && roomAwareRef.current) {
+      void startLiveVoiceMatcher(bossVoiceProfileRef.current).then((matcher) => {
+        if (isListeningRef.current) {
+          voiceMatcherRef.current = matcher;
+        } else {
+          matcher?.stop();
+        }
+      });
+    }
 
     const handle = startVoiceListening({
       lang: voiceLangRef.current,
-      silenceMs: 1450,
+      silenceMs: 750,
       onInterim: (interimText) => {
         setLiveTranscript(interimText);
       },
-      onFinal: (finalText) => {
+      onFinal: (finalText, confidence = 0) => {
         setLiveTranscript("");
         isListeningRef.current = false;
         setIsListening(false);
-        if (finalText.trim()) {
-          sendStreamedPromptRef.current?.(finalText.trim(), "chat");
+        const matcher = voiceMatcherRef.current;
+        voiceMatcherRef.current = null;
+        const sim = matcher?.getRecentSimilarity() ?? null;
+        matcher?.stop();
+
+        const trimmedSpeech = finalText.trim();
+        if (!trimmedSpeech) return;
+
+        const decision = classifyAmbientSpeech({
+          transcript: trimmedSpeech,
+          confidence,
+          voiceSimilarity: sim,
+          hasVoiceProfile: Boolean(bossVoiceProfileRef.current),
+          roomAwareMode: roomAwareRef.current,
+        });
+
+        if (decision.action === "ignore_noise") {
+          return;
         }
+
+        if (decision.action === "ambient_observe") {
+          const timeStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+          const nextEntry = { time: timeStr, speaker: decision.speakerLabel, text: trimmedSpeech };
+          const updated = [...ambientLogsRef.current, nextEntry].slice(-8);
+          ambientLogsRef.current = updated;
+          setAmbientLogs(updated);
+          setAmbientNotice(`Room aware (${decision.reason}): silently noted without interrupting`);
+          return;
+        }
+
+        const ambientSnapshot =
+          ambientLogsRef.current.length > 0
+            ? "[AMBIENT_ROOM_CONTEXT — recent overheard environment speech before Boss spoke]:\n" +
+              ambientLogsRef.current
+                .map((e) => `- (${e.time}) ${e.speaker}: "${e.text}"`)
+                .join("\n")
+            : undefined;
+        if (ambientSnapshot) {
+          ambientLogsRef.current = [];
+          setAmbientLogs([]);
+        }
+        sendStreamedPromptRef.current?.(trimmedSpeech, "chat", ambientSnapshot);
       },
       onNoSpeech: () => {
         isListeningRef.current = false;
         setIsListening(false);
         setLiveTranscript("");
+        voiceMatcherRef.current?.stop();
+        voiceMatcherRef.current = null;
         if (!voiceCallRef.current) {
           setErrorBanner("Koi awaj sunai nahi di — mic ke paas bolkar dubara try karo.");
         }
@@ -467,6 +590,8 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         isListeningRef.current = false;
         setIsListening(false);
         setLiveTranscript("");
+        voiceMatcherRef.current?.stop();
+        voiceMatcherRef.current = null;
         if (fatal) {
           setVoiceBlocked(true);
           setVoiceCallActive(false);
@@ -478,6 +603,8 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         setIsListening(false);
         setLiveTranscript("");
         speechRecRef.current = null;
+        voiceMatcherRef.current?.stop();
+        voiceMatcherRef.current = null;
       },
     });
     if (handle) {
@@ -488,6 +615,50 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   }, []);
 
   beginListeningRef.current = beginListening;
+
+  // Real-time Barge-In Listener: interrupt speaking mid-sentence when Boss starts talking
+  useEffect(() => {
+    if (!isSpeaking || !voiceCallActive || streaming || isListening || voiceBlocked) {
+      if (bargeInRecRef.current) {
+        bargeInRecRef.current.abort();
+        bargeInRecRef.current = null;
+      }
+      return;
+    }
+
+    const handle = startVoiceListening({
+      lang: voiceLangRef.current,
+      bargeInMode: true,
+      onBargeIn: () => {
+        if (!isSpeakingRef.current) return;
+        stopSpeaking();
+        isSpeakingRef.current = false;
+        setIsSpeaking(false);
+        setSpeakingMsgId(null);
+        bargeInRecRef.current?.abort();
+        bargeInRecRef.current = null;
+        setTimeout(() => {
+          if (voiceCallRef.current && !isListeningRef.current && !isSendingRef.current) {
+            beginListeningRef.current?.();
+          }
+        }, 60);
+      },
+      onFinal: () => {
+        // bargeInMode handles interruption in onBargeIn
+      },
+      onEnd: () => {
+        bargeInRecRef.current = null;
+      },
+    });
+
+    if (handle) {
+      bargeInRecRef.current = handle;
+    }
+    return () => {
+      handle?.abort();
+      bargeInRecRef.current = null;
+    };
+  }, [isSpeaking, voiceCallActive, streaming, isListening, voiceBlocked]);
 
   // Continuous Hands-Free Talk loop: auto-listen whenever Voice Talk is ON and idle
   useEffect(() => {
@@ -503,13 +674,19 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       ) {
         beginListeningRef.current?.();
       }
-    }, 500);
+    }, 260);
     return () => clearTimeout(timer);
   }, [voiceCallActive, streaming, busyAction, isSpeaking, isListening, voiceBlocked]);
 
   const handleToggleMic = () => {
     primeSpeechSynthesis();
     setVoiceBlocked(false);
+    if (isSpeaking) {
+      stopSpeaking();
+      isSpeakingRef.current = false;
+      setIsSpeaking(false);
+      setSpeakingMsgId(null);
+    }
     if (isListening) {
       speechRecRef.current?.stop();
       isListeningRef.current = false;
@@ -528,6 +705,9 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       setVoiceCallActive(false);
       voiceCallRef.current = false;
       speechRecRef.current?.abort();
+      bargeInRecRef.current?.abort();
+      voiceMatcherRef.current?.stop();
+      voiceMatcherRef.current = null;
       isListeningRef.current = false;
       setIsListening(false);
       setLiveTranscript("");
@@ -541,6 +721,29 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     voiceCallRef.current = true;
     setVoiceReplyEnabled(true);
     voiceReplyRef.current = true;
+  };
+
+  const handleEnrollBossVoice = async () => {
+    if (enrollingVoice) return;
+    if (bossVoiceProfile) {
+      clearBossVoiceProfile();
+      setBossVoiceProfile(null);
+      setAmbientNotice("Boss Voice ID cleared — click Train Voice ID to re-enroll.");
+      return;
+    }
+    setErrorBanner(null);
+    setEnrollingVoice(true);
+    setEnrollProgress(0);
+    try {
+      const profile = await enrollBossVoice((pct) => setEnrollProgress(pct));
+      setBossVoiceProfile(profile);
+      setAmbientNotice(`Boss Voice ID trained (${profile.samplesCount} frames, ~${profile.centroidHz}Hz).`);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : "Voice enrollment failed.");
+    } finally {
+      setEnrollingVoice(false);
+      setEnrollProgress(0);
+    }
   };
 
   const handleSpeakMessage = (msgId: string, text: string) => {
@@ -557,6 +760,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     setSpeakingMsgId(msgId);
     speakAsFemale(text, {
       preferredVoiceURI: selectedVoiceURIRef.current,
+      rate: speechRateRef.current,
       onStart: () => {
         isSpeakingRef.current = true;
         setIsSpeaking(true);
@@ -664,12 +868,46 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
             setLivePlan([]);
             setLiveToolEvents([]);
             setMessages((prev) => [...prev, assistantMsg]);
+
+            // Execute any queued laptop_control bridge commands on Boss's Windows Local PC Agent
+            const bridgeEvents = (assistantMsg.analysis_json?.agent_trace?.tool_events || []).filter(
+              (ev) => ev.bridge_command?.action
+            );
+            let speakText = assistantMsg.content;
+            if (bridgeEvents.length > 0) {
+              const collectedPcResults: PcAgentResult[] = [];
+              for (const ev of bridgeEvents) {
+                try {
+                  const pcRes = await executeOnLocalPcAgent(
+                    ev.bridge_command!.action,
+                    ev.bridge_command!.params || {}
+                  );
+                  collectedPcResults.push(pcRes);
+                  if (pcRes.action === "system_info" && pcRes.ram_total_gb) {
+                    speakText = `Boss, aapke laptop me CPU ${pcRes.cpu_load_percent ?? 0}% aur RAM ${pcRes.ram_used_gb} of ${pcRes.ram_total_gb} GB use ho rahi hai${pcRes.battery_percent != null ? `, aur battery ${pcRes.battery_percent}% hai` : ""}.`;
+                  }
+                } catch (err) {
+                  collectedPcResults.push({
+                    ok: false,
+                    action: ev.bridge_command!.action,
+                    error:
+                      err instanceof Error
+                        ? `${err.message} — Laptop se live control ke liye 'scripts/Start_BARBARIK_PC_Agent.bat' run karein.`
+                        : "BARBARIK Local PC Agent (127.0.0.1:8765) offline hai.",
+                  });
+                }
+              }
+              setPcResultsByMsgId((prev) => ({ ...prev, [assistantMsg.id]: collectedPcResults }));
+              void checkLocalPcAgent().then((info) => setPcAgentInfo(info));
+            }
+
             if (voiceReplyRef.current || voiceCallRef.current) {
               isSpeakingRef.current = true;
               setIsSpeaking(true);
               setSpeakingMsgId(assistantMsg.id);
-              speakAsFemale(assistantMsg.content, {
+              speakAsFemale(speakText, {
                 preferredVoiceURI: selectedVoiceURIRef.current,
+                rate: speechRateRef.current,
                 onStart: () => {
                   if (streamSeq !== contextSeqRef.current) return;
                   isSpeakingRef.current = true;
@@ -1064,8 +1302,9 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
                   setSelectedVoiceURI(uri);
                   selectedVoiceURIRef.current = uri;
                   localStorage.setItem("barbarik_female_voice_uri", uri);
-                  speakAsFemale("Namaste, main aapki AI assistant hoon. Bataiye kya help karun?", {
+                  speakAsFemale("Namaste Boss, main Sonu sir ke saath hoon. Bataiye kya command hai?", {
                     preferredVoiceURI: uri,
+                    rate: speechRateRef.current,
                     onStart: () => setIsSpeaking(true),
                     onEnd: () => setIsSpeaking(false),
                     onError: () => setIsSpeaking(false),
@@ -1081,6 +1320,80 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
                 ))}
               </select>
             )}
+
+            <select
+              value={String(speechRate)}
+              onChange={(e) => {
+                const nextRate = Number(e.target.value);
+                setSpeechRate(nextRate);
+                speechRateRef.current = nextRate;
+                localStorage.setItem("barbarik_voice_rate", String(nextRate));
+              }}
+              title="Voice speaking speed"
+              className="rounded-lg border border-slate-800 bg-obsidian-950 px-2 py-1.5 text-xs text-slate-200 focus:border-pink-500 focus:outline-none"
+            >
+              <option value="1">Speed 1.0x</option>
+              <option value="1.18">Speed 1.2x (Fast)</option>
+              <option value="1.35">Speed 1.35x (Turbo)</option>
+            </select>
+
+            <button
+              type="button"
+              onClick={() => {
+                const next = !roomAwareMode;
+                setRoomAwareMode(next);
+                roomAwareRef.current = next;
+                localStorage.setItem("barbarik_room_aware", String(next));
+              }}
+              title="Hears room conversations for context, but replies ONLY when Boss speaks to her"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                roomAwareMode
+                  ? "border-violet-500/45 bg-violet-500/15 text-violet-200"
+                  : "border-slate-800 bg-obsidian-950 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Ear className="h-3.5 w-3.5" />
+              {roomAwareMode ? "Room Aware: ON" : "Direct Mode"}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleEnrollBossVoice}
+              disabled={enrollingVoice}
+              title="Train your 3.5-second Boss Voice ID so she recognizes Sonu's voice over others"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                bossVoiceProfile
+                  ? "border-emerald-500/45 bg-emerald-500/15 text-emerald-200"
+                  : enrollingVoice
+                    ? "border-amber-500/50 bg-amber-500/20 text-amber-200 animate-pulse"
+                    : "border-slate-700 bg-obsidian-950 text-slate-300 hover:border-electric-500/50"
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              {enrollingVoice
+                ? `Speak now (${enrollProgress}%)`
+                : bossVoiceProfile
+                  ? "Boss Voice ID ✓"
+                  : "Train Voice ID"}
+            </button>
+
+            <button
+              type="button"
+              onClick={async () => {
+                const info = await checkLocalPcAgent();
+                setPcAgentInfo(info);
+                if (!info) setShowPcSetup((prev) => !prev);
+              }}
+              title="Check Windows Local PC Agent connection for live laptop inspection & controls"
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                pcAgentInfo?.online
+                  ? "border-cyan-500/45 bg-cyan-500/15 text-cyan-200"
+                  : "border-slate-800 bg-obsidian-950 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Laptop className="h-3.5 w-3.5" />
+              {pcAgentInfo?.online ? `PC: ${pcAgentInfo.hostname || "Online"}` : "Connect Laptop"}
+            </button>
 
             <select
               value={expertiseLevel}
@@ -1177,6 +1490,53 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         {errorBanner && (
           <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
             {errorBanner}
+          </div>
+        )}
+
+        {ambientNotice && (
+          <div className="flex items-center justify-between gap-2 rounded-xl border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200">
+            <div className="flex items-center gap-2">
+              <Ear className="h-3.5 w-3.5 text-violet-300" />
+              <span>{ambientNotice}</span>
+              {ambientLogs.length > 0 && (
+                <span className="rounded bg-violet-500/20 px-1.5 py-0.5 font-mono text-[10px]">
+                  {ambientLogs.length} context note(s) stored
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setAmbientNotice(null)}
+              className="text-violet-300 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {showPcSetup && !pcAgentInfo?.online && (
+          <div className="rounded-xl border border-cyan-500/35 bg-cyan-500/10 p-3 text-xs text-cyan-100">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <p className="font-semibold text-cyan-200">
+                  Live Laptop Control Bridge (for https://barbarik-ai.vercel.app)
+                </p>
+                <p className="mt-1 text-[11px] text-slate-300">
+                  Cloud website se apne Windows laptop ka CPU/RAM, Battery, Brightness, Volume, Apps aur Screenshot control karne ke liye laptop par{" "}
+                  <code className="rounded bg-black/40 px-1.5 py-0.5 text-cyan-200">
+                    scripts\Start_BARBARIK_PC_Agent.bat
+                  </code>{" "}
+                  run karein, phir <strong>Connect Laptop</strong> dabayein.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPcSetup(false)}
+                className="text-cyan-300 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
         )}
 
@@ -1290,13 +1650,71 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
                   {msg.role === "user" ? (
                     <p className="whitespace-pre-wrap text-xs leading-relaxed text-slate-100">
-                      {msg.content}
+                      {msg.content.replace(/\n\nReference Excerpt:\n\[AMBIENT_ROOM_CONTEXT[\s\S]*$/m, "")}
                     </p>
                   ) : (
                     <>
                       {msg.analysis_json?.agent_trace && (
                         <AgentTraceCard trace={msg.analysis_json.agent_trace} />
                       )}
+                      {pcResultsByMsgId[msg.id]?.map((pcRes, pIdx) => (
+                        <div
+                          key={`${msg.id}-pc-${pIdx}`}
+                          className="mb-3 rounded-xl border border-cyan-500/35 bg-obsidian-900/90 p-3 text-xs"
+                        >
+                          <div className="mb-1.5 flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-cyan-300">
+                            <Laptop className="h-3.5 w-3.5" />
+                            Laptop Control · {pcRes.action || "result"}
+                          </div>
+                          {pcRes.error ? (
+                            <p className="text-rose-300">{pcRes.error}</p>
+                          ) : pcRes.image_base64 ? (
+                            <img
+                              src={`data:${pcRes.mime_type || "image/png"};base64,${pcRes.image_base64}`}
+                              alt="Laptop screen capture"
+                              className="max-h-72 w-full rounded-lg border border-slate-800 object-contain bg-black"
+                            />
+                          ) : (
+                            <div className="grid gap-1.5 font-mono text-[11px] text-slate-200 sm:grid-cols-2">
+                              {pcRes.hostname && <div>Host: {pcRes.hostname} ({pcRes.username})</div>}
+                              {pcRes.cpu_load_percent != null && <div>CPU Load: {pcRes.cpu_load_percent}%</div>}
+                              {pcRes.ram_total_gb != null && (
+                                <div>
+                                  RAM: {pcRes.ram_used_gb} / {pcRes.ram_total_gb} GB
+                                </div>
+                              )}
+                              {pcRes.battery_percent != null && (
+                                <div>
+                                  Battery: {pcRes.battery_percent}% {pcRes.battery_charging ? "(Charging)" : ""}
+                                </div>
+                              )}
+                              {pcRes.wifi_ssid && <div>Wi-Fi: {pcRes.wifi_ssid}</div>}
+                              {pcRes.volume_percent != null && (
+                                <div>
+                                  Volume: {pcRes.volume_percent}% {pcRes.muted ? "(Muted)" : ""}
+                                </div>
+                              )}
+                              {pcRes.brightness_percent != null && <div>Brightness: {pcRes.brightness_percent}%</div>}
+                              {pcRes.launched && <div>Opened: {pcRes.launched}</div>}
+                              {pcRes.disks && pcRes.disks.length > 0 && (
+                                <div className="sm:col-span-2">
+                                  Disks: {pcRes.disks.map((d) => `${d.drive} ${d.free_gb}/${d.total_gb}GB free`).join(" · ")}
+                                </div>
+                              )}
+                              {pcRes.processes && (
+                                <div className="sm:col-span-2 max-h-32 overflow-y-auto text-[10px]">
+                                  {pcRes.processes.map((pr) => `${pr.name} (${pr.memory_mb}MB)`).join(" · ")}
+                                </div>
+                              )}
+                              {pcRes.entries && (
+                                <div className="sm:col-span-2 max-h-36 overflow-y-auto text-[10px]">
+                                  {pcRes.path}: {pcRes.entries.slice(0, 20).map((e) => (e.type === "dir" ? `[${e.name}]` : e.name)).join(", ")}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      ))}
                       <MarkdownRenderer content={msg.content} />
                       {msg.analysis_json &&
                         Object.keys(msg.analysis_json).some((k) => k !== "agent_trace") && (

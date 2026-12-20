@@ -236,3 +236,27 @@ def test_chat_attachment_staging_and_math_tool_loop(
     os.environ["AI_PROVIDER"] = "none"
     os.environ["GEMINI_API_KEY"] = ""
     get_settings.cache_clear()
+
+
+def test_fast_stream_routing_persona_and_laptop_control() -> None:
+    from app.services.agent_brain_service import _should_use_direct_fast_stream
+    from app.services.engineering_analysis_service import EngineeringAnalysisService
+    from app.services.laptop_control_service import LaptopControlService
+
+    assert _should_use_direct_fast_stream("kaisi ho aap aaj", None) is True
+    assert _should_use_direct_fast_stream("wo log kya baat kar rahe the", None) is True
+    assert _should_use_direct_fast_stream("Check my laptop battery and RAM", None) is False
+    assert _should_use_direct_fast_stream("What is 25 * 16?", None) is False
+    assert _should_use_direct_fast_stream("Create 3D night lamp model", None) is False
+
+    prompt = EngineeringAnalysisService.build_system_prompt("intermediate", "Active Project Context: None")
+    assert "Boss" in prompt and "Sonu" in prompt
+    assert "NEVER call the user 'janu'" in prompt
+
+    sys_info = LaptopControlService.execute("system_info")
+    if os.name == "nt":
+        assert sys_info["ok"] is True
+        assert sys_info.get("ram_total_gb", 0) > 0
+        assert isinstance(sys_info.get("disks"), list)
+    else:
+        assert sys_info.get("bridge_required") is True

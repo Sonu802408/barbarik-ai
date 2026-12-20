@@ -195,6 +195,7 @@ export interface AgentToolEvent {
   ok?: boolean;
   summary?: string;
   arguments?: Record<string, unknown>;
+  bridge_command?: { action: string; params?: Record<string, unknown> };
 }
 
 export interface AgentTrace {

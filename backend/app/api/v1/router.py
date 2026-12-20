@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 
-from app.api.v1 import agents, ai, auth, cad, chat, electronics, files, firmware, gadget_engine, health, manufacturing, memories, modules, pcb, projects, simulations
+from app.api.v1 import agents, ai, auth, cad, chat, electronics, files, firmware, gadget_engine, health, laptop, manufacturing, memories, modules, pcb, projects, simulations
 
 api_router = APIRouter()
 api_router.include_router(health.router)
@@ -9,6 +9,7 @@ api_router.include_router(projects.router)
 api_router.include_router(files.router)
 api_router.include_router(ai.router)
 api_router.include_router(chat.router)
+api_router.include_router(laptop.router)
 api_router.include_router(memories.router)
 api_router.include_router(gadget_engine.router)
 api_router.include_router(cad.router)
