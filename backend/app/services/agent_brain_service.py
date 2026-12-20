@@ -17,13 +17,13 @@ from app.schemas.project import (
     ProjectUpdate,
 )
 from app.services.agent_orchestrator_service import AgentOrchestratorService
+from app.services.companion_service import CompanionService
 from app.services.electronics_library_service import CURATED_COMPONENTS_SEED
 from app.services.knowledge_service import CURATED_KNOWLEDGE_SEED
 from app.services.laptop_control_service import LaptopControlService
 from app.services.memory_service import MemoryService
 from app.services.multimodal_research_service import MultimodalResearchService
 from app.services.precision_engines import PrecisionEngines
-from app.services.project_context_service import ProjectContextService
 from app.services.project_service import ProjectService
 from app.services.web_knowledge_service import WebKnowledgeService
 from app.services.workspace_service import WorkspaceService
@@ -205,7 +205,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "get", "create", "update", "add_component", "run_pipeline", "save_memory", "save_relationship", "search_kb"],
+                    "enum": ["list", "get", "create", "update", "add_component", "run_pipeline", "save_memory", "search_kb"],
                 },
                 "project_id": {"type": "string", "description": "Project UUID or project name (defaults to active project)"},
                 "name": {"type": "string"},
@@ -250,6 +250,28 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "companion_memory",
+        "description": "Grow BARBARIK AI's wisdom & permanently remember Boss's family/social relationships (Papa, Mummy, Brother, Sister, Kids, Friends) and personal lessons.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["save_person", "list_people", "save_lesson", "get_growth_profile"],
+                },
+                "person_name": {"type": "string", "description": "Person's name (e.g. 'Papa', 'Sunita', 'Rohan')"},
+                "relation_role": {
+                    "type": "string",
+                    "description": "father, mother, brother, sister, child, elder, friend, or colleague",
+                },
+                "how_to_address": {"type": "string", "description": "Honorific like 'Papa ji', 'Mummy ji', 'Didi', 'Beta'"},
+                "notes": {"type": "string", "description": "Preferences or relationship notes"},
+                "lesson": {"type": "string", "description": "Personal lesson or preference taught by Boss"},
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 _TOOL_INTENT_RE = re.compile(
@@ -260,7 +282,8 @@ _TOOL_INTENT_RE = re.compile(
     r"html|css|react|python|node|javascript|code|script|debug|test|api|security|scan|vulnerability|"
     r"file|folder|directory|workspace|read|write|edit|create|build|generate|make|banao|bana|"
     r"3d|obj|stl|gltf|glb|lamp|mesh|model|image|photo|poster|picture|diagram|audio|sound|wav|melody|"
-    r"project|component|bom|pipeline|memory|remember|save|knowledge|yaad|papa|mummy|mother|father|brother|sister|bhai|behen|"
+    r"project|component|bom|pipeline|memory|remember|save|knowledge|"
+    r"papa|mummy|father|mother|brother|sister|bhai|behen|didi|bhaiya|dadaji|dadiji|beta|bacha|bache|kid|kids|family|rishta|relationship|lesson|seekho|yaad|"
     r"laptop|computer|pc|system|battery|ram|cpu|disk|storage|drive|volume|sound|brightness|screen|"
     r"screenshot|snap|lock|open|launch|khol|chala|band|process|task|chrome|edge|notepad|vscode|settings|wifi|bluetooth)\b)",
     re.IGNORECASE,
@@ -403,6 +426,12 @@ def _summarize_tool_result(name: str, result: Dict[str, Any], ok: bool) -> str:
         if result.get("bridge_required"):
             return f"Dispatched '{act}' to Laptop Agent"
         return f"Laptop {act} executed"
+    if name == "companion_memory":
+        if "person_name" in result:
+            return f"Remembered {result['person_name']} ({result.get('relation_role', '')})"
+        if "maturity_label" in result:
+            return f"{result['maturity_label']} ({result.get('experience_points', 0)} XP)"
+        return "Companion memory updated"
     return "Completed"
 
 
@@ -756,14 +785,6 @@ class AgentBrainService:
                 if p_act == "search_kb":
                     return _search_engineering_kb(str(args.get("query") or "")), True
 
-                if p_act == "save_relationship":
-                    return ProjectContextService.save_social_relationship(
-                        user_id=user.id,
-                        person_name=str(args.get("name") or ""),
-                        relationship_role=str(args.get("category") or args.get("goal") or "Family / Friend"),
-                        notes=str(args.get("description") or ""),
-                    ), True
-
             # --- 9. Laptop Control ---
             if name == "laptop_control":
                 act = str(args.get("action") or "system_info").lower()
@@ -781,6 +802,36 @@ class AgentBrainService:
                         files_changed.append(saved["path"])
                     _track_media(saved["path"], "screenshot")
                 return res, True
+
+            # --- 10. Companion Growth & Relationship Memory ---
+            if name == "companion_memory":
+                act = str(args.get("action") or "get_growth_profile").lower()
+                if act == "save_person":
+                    rel = CompanionService.upsert_relationship(
+                        db=db,
+                        user=user,
+                        person_name=str(args.get("person_name") or ""),
+                        relation_role=str(args.get("relation_role") or "friend"),
+                        how_to_address=str(args.get("how_to_address") or ""),
+                        notes=str(args.get("notes") or ""),
+                    )
+                    return {
+                        "id": rel.id,
+                        "person_name": rel.person_name,
+                        "relation_role": rel.relation_role,
+                        "how_to_address": rel.how_to_address,
+                        "respect_level": rel.respect_level,
+                        "saved": True,
+                    }, True
+                if act == "save_lesson":
+                    prof = CompanionService.save_lesson(db, user, str(args.get("lesson") or ""))
+                    return {
+                        "maturity_stage": prof.maturity_stage,
+                        "maturity_label": prof.maturity_label,
+                        "experience_points": prof.experience_points,
+                        "lessons_count": len(prof.learned_lessons_json or []),
+                    }, True
+                return CompanionService.get_full_state(db, user), True
 
             return {"error": f"Unknown tool '{name}'"}, False
         except BarbarikError as exc:

@@ -12,6 +12,7 @@ import type {
   ChatMessage,
   ChatSendResponse,
   CircuitDesign,
+  CompanionProfileState,
   ConversationDetail,
   ConversationListResponse,
   ConversationSummary,
@@ -502,6 +503,28 @@ export const api = {
     }
     return await resp.arrayBuffer();
   },
+
+  getCompanionProfile: () => request<CompanionProfileState>("/companion/profile"),
+
+  addCompanionRelationship: (payload: {
+    person_name: string;
+    relation_role: string;
+    how_to_address?: string;
+    notes?: string;
+  }) =>
+    request<{ id: string; person_name: string; relation_role: string }>(
+      "/companion/relationships",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+
+  deleteCompanionRelationship: (relId: string) =>
+    request<void>(`/companion/relationships/${relId}`, { method: "DELETE" }),
+
+  addCompanionLesson: (lesson: string) =>
+    request<CompanionProfileState>("/companion/lessons", {
+      method: "POST",
+      body: JSON.stringify({ lesson }),
+    }),
 
   listProjectMemories: (
     projectId: string,

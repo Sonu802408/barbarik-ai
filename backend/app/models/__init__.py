@@ -9,6 +9,7 @@ from app.models.agents import (
 )
 from app.models.ai_brain import ChatMessage, Conversation, ProjectMemory
 from app.models.cad_design import CadDesign, CadDesignVersion
+from app.models.companion import CompanionProfile, UserRelationship
 from app.models.electronics import CircuitDesign, DatasheetDocument, ElectronicComponent
 from app.models.file import ProjectFile
 from app.models.firmware import FirmwareProject, FirmwareRelease
@@ -27,6 +28,8 @@ __all__ = [
     "Conversation",
     "ChatMessage",
     "ProjectMemory",
+    "CompanionProfile",
+    "UserRelationship",
     "GadgetConceptAnalysis",
     "EngineeringKnowledgeEntry",
     "CadDesign",

@@ -63,6 +63,7 @@ import type {
   AIProviderStatus,
   ChatActionType,
   ChatMessage,
+  CompanionProfileState,
   ConversationSummary,
   ExpertiseLevel,
   ImageAttachmentInput,
@@ -195,6 +196,11 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   const [pcAgentInfo, setPcAgentInfo] = useState<PcAgentResult | null>(null);
   const [pcResultsByMsgId, setPcResultsByMsgId] = useState<Record<string, PcAgentResult[]>>({});
   const [showPcSetup, setShowPcSetup] = useState(false);
+  const [companionProfile, setCompanionProfile] = useState<CompanionProfileState | null>(null);
+  const [showGrowthDrawer, setShowGrowthDrawer] = useState(false);
+  const [newPersonName, setNewPersonName] = useState("");
+  const [newPersonRole, setNewPersonRole] = useState("father");
+  const [newPersonAddress, setNewPersonAddress] = useState("");
 
   const abortRef = useRef<AbortController | null>(null);
   const activeConvIdRef = useRef<string | null>(null);
@@ -261,9 +267,19 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     bossVoiceProfileRef.current = bossVoiceProfile;
   }, [bossVoiceProfile]);
 
+  const refreshCompanion = useCallback(async () => {
+    try {
+      const prof = await api.getCompanionProfile();
+      setCompanionProfile(prof);
+    } catch {
+      // non-fatal
+    }
+  }, []);
+
   useEffect(() => {
     void checkLocalPcAgent().then((res) => setPcAgentInfo(res));
-  }, []);
+    void refreshCompanion();
+  }, [refreshCompanion]);
 
   useEffect(() => {
     const refreshVoices = () => {
@@ -926,6 +942,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
               });
             }
             await loadConversations(convId);
+            await refreshCompanion();
             if (onPromptExecuted) await onPromptExecuted();
           },
           onError: (err) => {
@@ -1408,6 +1425,18 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
             <button
               type="button"
+              onClick={() => setShowGrowthDrawer((prev) => !prev)}
+              title="Developmental growth stage, learned lessons, and family relationship memory"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-pink-500/35 bg-pink-500/10 px-2.5 py-1.5 text-xs font-medium text-pink-200 hover:bg-pink-500/20"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-pink-300" />
+              {companionProfile
+                ? `Stage ${companionProfile.maturity_stage} · ${companionProfile.experience_points} XP`
+                : "Growth & Family"}
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 setMemoryPrefill("");
                 setMemorySourceMsgId(undefined);
@@ -1451,6 +1480,133 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         </div>
 
         {/* Provider Setup Notice if Unconfigured */}
+        {showGrowthDrawer && companionProfile && (
+          <div className="panel-surface rounded-2xl border-pink-500/35 p-3.5 text-xs text-slate-200">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+              <div>
+                <p className="font-semibold text-pink-200">
+                  {companionProfile.maturity_label} · {companionProfile.experience_points} XP
+                  {companionProfile.next_stage_xp ? ` (Next: ${companionProfile.next_stage_xp} XP)` : " (Max Wisdom)"}
+                </p>
+                <p className="text-[11px] text-slate-400">
+                  Boss: <strong className="text-white">{companionProfile.boss_name}</strong> · Shared chats:{" "}
+                  {companionProfile.interactions_count}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGrowthDrawer(false)}
+                className="text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-2.5 grid gap-3 sm:grid-cols-2">
+              <div>
+                <p className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-pink-300">
+                  Family & Relationships ({companionProfile.relationships.length})
+                </p>
+                <div className="max-h-28 space-y-1 overflow-y-auto pr-1">
+                  {companionProfile.relationships.length === 0 ? (
+                    <p className="text-[11px] text-slate-500">
+                      Abhi koi family member save nahi hai — introduce karein ya neeche add karein.
+                    </p>
+                  ) : (
+                    companionProfile.relationships.map((r) => (
+                      <div
+                        key={r.id}
+                        className="flex items-center justify-between rounded-lg bg-obsidian-950/70 px-2 py-1 text-[11px]"
+                      >
+                        <span>
+                          <strong className="text-white">{r.person_name}</strong> ({r.relation_role}) →{" "}
+                          <span className="text-pink-300">{r.how_to_address}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.deleteCompanionRelationship(r.id);
+                            await refreshCompanion();
+                          }}
+                          className="text-slate-500 hover:text-rose-400"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  <input
+                    type="text"
+                    value={newPersonName}
+                    onChange={(e) => setNewPersonName(e.target.value)}
+                    placeholder="Name (e.g. Papa / Sunita)"
+                    className="w-28 flex-1 rounded-lg border border-slate-800 bg-obsidian-950 px-2 py-1 text-[11px] text-white"
+                  />
+                  <select
+                    value={newPersonRole}
+                    onChange={(e) => setNewPersonRole(e.target.value)}
+                    className="rounded-lg border border-slate-800 bg-obsidian-950 px-1.5 py-1 text-[11px] text-white"
+                  >
+                    <option value="father">Papa / Father</option>
+                    <option value="mother">Mummy / Mother</option>
+                    <option value="brother">Brother / Bhai</option>
+                    <option value="sister">Sister / Didi</option>
+                    <option value="child">Child / Bache</option>
+                    <option value="elder">Elder</option>
+                    <option value="friend">Friend</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={newPersonAddress}
+                    onChange={(e) => setNewPersonAddress(e.target.value)}
+                    placeholder="Call as (e.g. Papa ji)"
+                    className="w-24 rounded-lg border border-slate-800 bg-obsidian-950 px-2 py-1 text-[11px] text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!newPersonName.trim()) return;
+                      await api.addCompanionRelationship({
+                        person_name: newPersonName.trim(),
+                        relation_role: newPersonRole,
+                        how_to_address: newPersonAddress.trim(),
+                      });
+                      setNewPersonName("");
+                      setNewPersonAddress("");
+                      await refreshCompanion();
+                    }}
+                    className="rounded-lg bg-pink-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-pink-400"
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <p className="mb-1.5 font-mono text-[10px] uppercase tracking-wider text-gold-300">
+                  Learned Lessons ({companionProfile.learned_lessons.length})
+                </p>
+                <div className="max-h-36 space-y-1 overflow-y-auto text-[11px] text-slate-300">
+                  {companionProfile.learned_lessons.length === 0 ? (
+                    <p className="text-slate-500">
+                      Baat karte-karte Sonu Boss jo sikhayenge, wo sab yahan yaad rahega.
+                    </p>
+                  ) : (
+                    companionProfile.learned_lessons.map((ls, i) => (
+                      <div key={i} className="rounded-lg bg-obsidian-950/70 px-2 py-1">
+                        • {ls}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
         {!aiStatus?.configured && (
           <div className="panel-surface rounded-2xl border-amber-500/30 p-3.5 text-xs text-amber-100">
             <div className="flex flex-wrap items-start justify-between gap-2.5">

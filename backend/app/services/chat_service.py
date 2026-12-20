@@ -20,6 +20,7 @@ from app.schemas.chat import (
     ExpertiseLevel,
 )
 from app.services.agent_brain_service import AgentBrainService
+from app.services.companion_service import CompanionService
 from app.services.conversation_service import ConversationService
 from app.services.engineering_analysis_service import EngineeringAnalysisService
 from app.services.message_service import MessageService
@@ -75,6 +76,38 @@ class ChatService:
         return augmented, image_atts
 
     @staticmethod
+    def _build_full_context_and_prompt(
+        db: Session,
+        user: User,
+        conv,
+        payload: ChatSendRequest,
+        effective_prompt: str,
+        workspace_id: str,
+    ) -> str:
+        CompanionService.record_interaction(db, user, xp_gain=8)
+        companion_block = CompanionService.build_companion_context_block(db, user)
+        project_block = ProjectContextService.build_project_context_block(
+            db=db,
+            user=user,
+            project_id=conv.project_id,
+            query=effective_prompt,
+            exclude_conversation_id=conv.id,
+        )
+        context_block = f"{companion_block}\n\n{project_block}"
+        if payload.agent_mode:
+            return EngineeringAnalysisService.build_agent_system_prompt(
+                expertise_level=conv.expertise_level,  # type: ignore[arg-type]
+                project_context_block=context_block,
+                action_type=payload.action_type,
+                workspace_id=workspace_id,
+            )
+        return EngineeringAnalysisService.build_system_prompt(
+            expertise_level=conv.expertise_level,  # type: ignore[arg-type]
+            project_context_block=context_block,
+            action_type=payload.action_type,
+        )
+
+    @staticmethod
     async def send_message(
         db: Session,
         user: User,
@@ -96,26 +129,9 @@ class ChatService:
         effective_prompt, image_atts = ChatService._stage_attachments(
             user.id, workspace_id, payload, effective_prompt
         )
-        context_block = ProjectContextService.build_project_context_block(
-            db=db,
-            user=user,
-            project_id=conv.project_id,
-            query=effective_prompt,
-            exclude_conversation_id=conv.id,
+        system_prompt = ChatService._build_full_context_and_prompt(
+            db, user, conv, payload, effective_prompt, workspace_id
         )
-        if payload.agent_mode:
-            system_prompt = EngineeringAnalysisService.build_agent_system_prompt(
-                expertise_level=conv.expertise_level,  # type: ignore[arg-type]
-                project_context_block=context_block,
-                action_type=payload.action_type,
-                workspace_id=workspace_id,
-            )
-        else:
-            system_prompt = EngineeringAnalysisService.build_system_prompt(
-                expertise_level=conv.expertise_level,  # type: ignore[arg-type]
-                project_context_block=context_block,
-                action_type=payload.action_type,
-            )
 
         prior_turns = MessageService.get_recent_turns(db, conv.id, limit=14)
         user_msg = MessageService.add_message(
@@ -250,26 +266,9 @@ class ChatService:
         effective_prompt, image_atts = ChatService._stage_attachments(
             user.id, workspace_id, payload, effective_prompt
         )
-        context_block = ProjectContextService.build_project_context_block(
-            db=db,
-            user=user,
-            project_id=conv.project_id,
-            query=effective_prompt,
-            exclude_conversation_id=conv.id,
+        system_prompt = ChatService._build_full_context_and_prompt(
+            db, user, conv, payload, effective_prompt, workspace_id
         )
-        if payload.agent_mode:
-            system_prompt = EngineeringAnalysisService.build_agent_system_prompt(
-                expertise_level=conv.expertise_level,  # type: ignore[arg-type]
-                project_context_block=context_block,
-                action_type=payload.action_type,
-                workspace_id=workspace_id,
-            )
-        else:
-            system_prompt = EngineeringAnalysisService.build_system_prompt(
-                expertise_level=conv.expertise_level,  # type: ignore[arg-type]
-                project_context_block=context_block,
-                action_type=payload.action_type,
-            )
         prior_turns = MessageService.get_recent_turns(db, conv.id, limit=14)
         user_msg = MessageService.add_message(
             db=db,

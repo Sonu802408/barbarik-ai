@@ -189,6 +189,28 @@ export interface AgentPlanStep {
   status: "pending" | "in_progress" | "done" | "failed";
 }
 
+export interface UserRelationshipItem {
+  id: string;
+  person_name: string;
+  relation_role: string;
+  how_to_address: string;
+  respect_level: string;
+  notes: string;
+}
+
+export interface CompanionProfileState {
+  id: string;
+  companion_name: string;
+  boss_name: string;
+  maturity_stage: number;
+  maturity_label: string;
+  experience_points: number;
+  next_stage_xp: number | null;
+  interactions_count: number;
+  learned_lessons: string[];
+  relationships: UserRelationshipItem[];
+}
+
 export interface AgentToolEvent {
   id: string;
   name: string;

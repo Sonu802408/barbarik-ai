@@ -261,11 +261,39 @@ def test_fast_stream_routing_persona_and_laptop_control() -> None:
     else:
         assert sys_info.get("bridge_required") is True
 
-    from app.services.project_context_service import ProjectContextService
 
-    saved_rel = ProjectContextService.save_social_relationship(
-        "user-rel-test", "Rajesh", "Papa", "Treat with warm respect"
+def test_companion_growth_and_family_relationships(test_client: TestClient) -> None:
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "sonu_boss@barbarik.ai", "full_name": "Sonu Kumar", "password": "StrongPassword123!"},
     )
-    assert saved_rel["saved"] is True
-    social_block = ProjectContextService.get_social_profile_block("user-rel-test")
-    assert "Rajesh (Papa)" in social_block
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+    prof = test_client.get("/api/v1/companion/profile", headers=headers)
+    assert prof.status_code == 200
+    assert prof.json()["boss_name"] == "Sonu"
+    assert prof.json()["maturity_stage"] == 1
+
+    rel = test_client.post(
+        "/api/v1/companion/relationships",
+        headers=headers,
+        json={"person_name": "Rajeshwar", "relation_role": "father", "notes": "Morning chai lover"},
+    )
+    assert rel.status_code == 201
+    assert rel.json()["how_to_address"] == "Papa ji"
+    assert rel.json()["respect_level"] == "highest_respect"
+
+    for idx in range(3):
+        ls = test_client.post(
+            "/api/v1/companion/lessons",
+            headers=headers,
+            json={"lesson": f"Always prioritize Boss happiness #{idx}"},
+        )
+        assert ls.status_code == 200
+
+    updated = test_client.get("/api/v1/companion/profile", headers=headers).json()
+    assert updated["experience_points"] >= 50
+    assert updated["maturity_stage"] >= 2
+    assert len(updated["relationships"]) == 1
+    assert len(updated["learned_lessons"]) == 3
