@@ -297,3 +297,121 @@ def test_companion_growth_and_family_relationships(test_client: TestClient) -> N
     assert updated["maturity_stage"] >= 2
     assert len(updated["relationships"]) == 1
     assert len(updated["learned_lessons"]) == 3
+
+
+def test_pdf_studio_12_pdf_upload_compact_pack_watermark_and_ad(
+    test_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "pdf_boss@barbarik.ai", "full_name": "Sonu Boss", "password": "StrongPassword123!"},
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    conv_id = test_client.post("/api/v1/chat/conversations", headers=headers, json={"title": "PDF Merge Test"}).json()["id"]
+
+    # Build 12 separate PDFs where each only fills the top ~20% of an A4 page
+    attachments = []
+    for idx in range(1, 13):
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((48, 60), f"Tech Karma Note #{idx}", fontsize=14)
+        page.insert_text((48, 86), f"Topic {idx}: Important formula and practice summary for print.", fontsize=11)
+        pdf_bytes = doc.tobytes()
+        doc.close()
+        attachments.append(
+            {
+                "filename": f"note_{idx}.pdf",
+                "mime_type": "application/pdf",
+                "base64_data": base64.b64encode(pdf_bytes).decode("ascii"),
+            }
+        )
+
+    os.environ["AI_PROVIDER"] = "gemini"
+    os.environ["AI_MODEL"] = "gemini-3.5-flash-lite"
+    os.environ["GEMINI_API_KEY"] = "AIzaTestPdfKey12345"
+    get_settings.cache_clear()
+
+    step = {"n": 0}
+
+    class FakePdfClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url: str, headers: dict | None = None, json: dict | None = None):
+            step["n"] += 1
+            if step["n"] == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "candidates": [
+                            {
+                                "content": {
+                                    "parts": [
+                                        {
+                                            "functionCall": {
+                                                "name": "pdf_studio",
+                                                "args": {
+                                                    "action": "merge_and_pack",
+                                                    "output_path": "tech_karma_merged.pdf",
+                                                    "compact_pack": True,
+                                                    "watermark_text": "TECH KARMA CLASSES",
+                                                    "ad_header": "Tech Karma Classes — Smart Coaching Notes",
+                                                    "ad_footer": "Enroll at Tech Karma Classes | Print-Saver Edition",
+                                                },
+                                            }
+                                        }
+                                    ]
+                                }
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": "Boss, 12 PDFs merge aur space-align ho gayi hain Tech Karma Classes watermark ke saath!"}]}}]},
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakePdfClient)
+
+    resp = test_client.post(
+        f"/api/v1/chat/conversations/{conv_id}/stream",
+        headers=headers,
+        json={
+            "content": "In 12 PDFs ko merge kar do, space bacha kar align karo aur Tech Karma classes ka watermark & advertisement lagao",
+            "agent_mode": True,
+            "attachments": attachments,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert "tech_karma_merged.pdf" in resp.text
+
+    wid = WorkspaceService.resolve_workspace_id(None, conv_id)
+    preview_res = test_client.get(
+        f"/api/v1/chat/workspaces/{wid}/preview/tech_karma_merged.pdf",
+        headers=headers,
+    )
+    assert preview_res.status_code == 200
+    assert "application/pdf" in preview_res.headers.get("content-type", "")
+
+    merged_doc = pymupdf.open(stream=preview_res.content, filetype="pdf")
+    assert 1 <= len(merged_doc) <= 5, f"Expected compact packing to save >50% pages, got {len(merged_doc)}"
+    full_text = "\n".join(pg.get_text() for pg in merged_doc)
+    merged_doc.close()
+
+    assert "TECH KARMA CLASSES" in full_text
+    assert "Tech Karma Classes - Smart Coaching Notes" in full_text
+    assert "Enroll at Tech Karma Classes | Print-Saver Edition" in full_text
+    assert "Tech Karma Note #1" in full_text
+    assert "Tech Karma Note #12" in full_text
+
+    os.environ["AI_PROVIDER"] = "none"
+    os.environ["GEMINI_API_KEY"] = ""
+    get_settings.cache_clear()

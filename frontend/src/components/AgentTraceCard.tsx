@@ -16,10 +16,16 @@ import {
 } from "lucide-react";
 import { api } from "../lib/api";
 import { InlineModel3DViewer } from "./InlineModel3DViewer";
+import { InlinePdfViewer } from "./InlinePdfViewer";
 import type { AgentPlanStep, AgentToolEvent, AgentTrace, WorkspaceFileEntry } from "../types";
 
 const is3DModelPath = (filePath: string) =>
   /\.(obj|stl|glb|gltf)$/i.test(filePath.trim());
+
+const isOutputPdfPath = (filePath: string) => {
+  const clean = filePath.trim();
+  return /\.pdf$/i.test(clean) && !clean.toLowerCase().startsWith("uploads/");
+};
 
 interface AgentTraceCardProps {
   trace: AgentTrace;
@@ -201,10 +207,31 @@ export const AgentTraceCard: React.FC<AgentTraceCardProps> = ({
             ...(trace.files_changed || []).filter(is3DModelPath),
           ])
         );
-        const flatMedia = (trace.media_files || []).filter((m) => !is3DModelPath(m.path));
+        const pdfPaths = Array.from(
+          new Set([
+            ...(trace.media_files || []).map((m) => m.path).filter(isOutputPdfPath),
+            ...(trace.files_changed || []).filter(isOutputPdfPath),
+          ])
+        );
+        const flatMedia = (trace.media_files || []).filter(
+          (m) => !is3DModelPath(m.path) && !isOutputPdfPath(m.path)
+        );
 
         return (
           <>
+            {pdfPaths.length > 0 && !isStreaming && (
+              <div className="space-y-2 pt-1">
+                {pdfPaths.map((path) => (
+                  <InlinePdfViewer
+                    key={path}
+                    workspaceId={trace.workspace_id}
+                    filePath={path}
+                    previewToken={trace.preview_token}
+                  />
+                ))}
+              </div>
+            )}
+
             {model3DPaths.length > 0 && !isStreaming && (
               <div className="space-y-2 pt-1">
                 {model3DPaths.map((path) => (

@@ -1997,23 +1997,35 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
         {/* Attachment Chips */}
         {attachments.length > 0 && (
-          <div className="flex flex-wrap items-center gap-2">
-            {attachments.map((att, idx) => (
-              <span
-                key={`${att.filename}-${idx}`}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-electric-500/40 bg-electric-500/10 px-2.5 py-1 text-[11px] text-electric-200"
+          <div className="max-h-24 overflow-y-auto rounded-xl border border-slate-800/80 bg-obsidian-950/60 p-2">
+            <div className="mb-1.5 flex items-center justify-between text-[10px] font-mono text-electric-300">
+              <span>{attachments.length} file(s) attached (max 30)</span>
+              <button
+                type="button"
+                onClick={() => setAttachments([])}
+                className="text-slate-400 hover:text-rose-300"
               >
-                <Paperclip className="h-3 w-3" />
-                <span className="max-w-[180px] truncate">{att.filename}</span>
-                <button
-                  type="button"
-                  onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                  className="text-slate-400 hover:text-white"
+                Clear all
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {attachments.map((att, idx) => (
+                <span
+                  key={`${att.filename}-${idx}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-electric-500/40 bg-electric-500/10 px-2 py-0.5 text-[11px] text-electric-200"
                 >
-                  <X className="h-3 w-3" />
-                </button>
-              </span>
-            ))}
+                  <Paperclip className="h-3 w-3" />
+                  <span className="max-w-[160px] truncate">{att.filename}</span>
+                  <button
+                    type="button"
+                    onClick={() => setAttachments((prev) => prev.filter((_, i) => i !== idx))}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
           </div>
         )}
 
@@ -2035,11 +2047,11 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
             accept="image/*,.pdf,.csv,.json,.txt,.md,.py,.ts,.tsx,.js,.html,.css,.sql"
             className="hidden"
             onChange={async (e) => {
-              const files = Array.from(e.target.files || []).slice(0, 4);
+              const files = Array.from(e.target.files || []).slice(0, 30);
               const loaded: ImageAttachmentInput[] = [];
               for (const f of files) {
-                if (f.size > 4_500_000) {
-                  setErrorBanner(`File '${f.name}' exceeds 4.5 MB limit.`);
+                if (f.size > 8_500_000) {
+                  setErrorBanner(`File '${f.name}' exceeds 8.5 MB per-file limit.`);
                   continue;
                 }
                 const dataUrl = await new Promise<string>((resolve) => {
@@ -2055,7 +2067,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
                 });
               }
               if (loaded.length > 0) {
-                setAttachments((prev) => [...prev, ...loaded].slice(0, 4));
+                setAttachments((prev) => [...prev, ...loaded].slice(0, 30));
               }
               e.target.value = "";
             }}

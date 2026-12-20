@@ -46,7 +46,18 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         if "/workspaces/" in request.url.path and "/preview/" in request.url.path:
-            origins = " ".join(settings.cors_origins_list)
+            allowed_frames = list(
+                dict.fromkeys(
+                    settings.cors_origins_list
+                    + [
+                        "https://barbarik-ai.vercel.app",
+                        "https://*.vercel.app",
+                        "http://localhost:5173",
+                        "http://127.0.0.1:5173",
+                    ]
+                )
+            )
+            origins = " ".join(allowed_frames)
             response.headers["Content-Security-Policy"] = f"frame-ancestors 'self' {origins}"
         else:
             response.headers["X-Frame-Options"] = "DENY"

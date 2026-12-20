@@ -88,7 +88,7 @@ class ConversationListResponse(BaseModel):
 class ChatAttachmentIn(BaseModel):
     filename: str = Field(min_length=1, max_length=240)
     mime_type: str = Field(min_length=1, max_length=120)
-    base64_data: str = Field(min_length=1, max_length=8_000_000)
+    base64_data: str = Field(min_length=1, max_length=12_000_000)
 
 
 class ChatSendRequest(BaseModel):
@@ -96,7 +96,7 @@ class ChatSendRequest(BaseModel):
     action_type: ChatActionType = "chat"
     target_text: Optional[str] = Field(default=None, max_length=8000)
     agent_mode: bool = False
-    attachments: List[ChatAttachmentIn] = Field(default_factory=list, max_length=4)
+    attachments: List[ChatAttachmentIn] = Field(default_factory=list, max_length=30)
     temperature: float = Field(default=0.3, ge=0.0, le=1.5)
     max_tokens: int = Field(default=2048, ge=128, le=8192)
 

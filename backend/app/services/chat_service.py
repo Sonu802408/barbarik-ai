@@ -54,7 +54,7 @@ class ChatService:
             return prompt_text, []
         image_atts: list[dict[str, str]] = []
         staged_notes: list[str] = []
-        for att in payload.attachments[:4]:
+        for att in payload.attachments[:30]:
             saved = WorkspaceService.write_binary_attachment(
                 user_id=user_id,
                 workspace_id=workspace_id,

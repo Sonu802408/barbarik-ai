@@ -23,6 +23,7 @@ from app.services.knowledge_service import CURATED_KNOWLEDGE_SEED
 from app.services.laptop_control_service import LaptopControlService
 from app.services.memory_service import MemoryService
 from app.services.multimodal_research_service import MultimodalResearchService
+from app.services.pdf_studio_service import PdfStudioService
 from app.services.precision_engines import PrecisionEngines
 from app.services.project_service import ProjectService
 from app.services.web_knowledge_service import WebKnowledgeService
@@ -272,12 +273,52 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "pdf_studio",
+        "description": "Merge any number of uploaded PDFs (10+) into one compact print-ready A4 PDF: trims blank whitespace & packs half-empty pages together to save paper (`compact_pack=true`), adds diagonal watermark (`watermark_text`), and top/bottom advertisement banner (`ad_header`, `ad_footer`, `brand_subline`). If `input_paths` is omitted or empty, automatically merges all PDFs in `uploads/` in natural order.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["merge_and_pack"]},
+                "input_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of workspace PDF paths; leave empty to merge all uploaded PDFs in order",
+                },
+                "output_path": {
+                    "type": "string",
+                    "description": "Output filename (default 'merged_print_ready.pdf')",
+                },
+                "compact_pack": {
+                    "type": "boolean",
+                    "description": "Trim blank space and align/pack content blocks onto A4 sheets to save print pages (default true)",
+                },
+                "watermark_text": {
+                    "type": "string",
+                    "description": "Diagonal watermark text on every page (e.g. 'TECH KARMA CLASSES')",
+                },
+                "ad_header": {
+                    "type": "string",
+                    "description": "Top advertisement header text on every page",
+                },
+                "ad_footer": {
+                    "type": "string",
+                    "description": "Bottom advertisement banner text on every page",
+                },
+                "brand_subline": {
+                    "type": "string",
+                    "description": "Optional right-aligned tagline/contact in top header strip",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 _TOOL_INTENT_RE = re.compile(
     r"(\d+\s*[\+\-\*\/\^%]\s*\d+|"
     r"\b(calculate|calc|solve|equation|derivative|integrate|convert|emi|loan|gst|tax|roi|cagr|npv|break[- ]?even|"
-    r"ohm|resistor|capacitor|subnet|cidr|molar|chemistry|physics|forecast|csv|json|sql|database|query|pdf|"
+    r"ohm|resistor|capacitor|subnet|cidr|molar|chemistry|physics|forecast|csv|json|sql|database|query|pdf|pdfs|merge|combine|align|pack|trim|watermark|advertisement|ad|banner|print|pages|page|jodo|mila|bache|space|"
     r"search|google|internet|online|website|webpage|url|http|weather|mausam|temperature|paper|arxiv|seo|"
     r"html|css|react|python|node|javascript|code|script|debug|test|api|security|scan|vulnerability|"
     r"file|folder|directory|workspace|read|write|edit|create|build|generate|make|banao|bana|"
@@ -432,6 +473,11 @@ def _summarize_tool_result(name: str, result: Dict[str, Any], ok: bool) -> str:
         if "maturity_label" in result:
             return f"{result['maturity_label']} ({result.get('experience_points', 0)} XP)"
         return "Companion memory updated"
+    if name == "pdf_studio":
+        return (
+            f"Merged {result.get('source_files_count', 0)} PDFs ({result.get('source_pages_total', 0)} -> "
+            f"{result.get('output_pages_total', 0)} pages, saved {result.get('pages_saved', 0)}) -> {result.get('path', 'merged.pdf')}"
+        )
     return "Completed"
 
 
@@ -535,7 +581,7 @@ class AgentBrainService:
 
             def _track_media(rel_path: str, action_label: str) -> None:
                 if rel_path.lower().endswith(
-                    (".png", ".jpg", ".jpeg", ".svg", ".wav", ".obj", ".stl", ".glb", ".gltf")
+                    (".png", ".jpg", ".jpeg", ".svg", ".wav", ".pdf", ".obj", ".stl", ".glb", ".gltf")
                 ):
                     if not any(m.get("path") == rel_path for m in media_files):
                         media_files.append({"path": rel_path, "action": action_label})
@@ -832,6 +878,25 @@ class AgentBrainService:
                         "lessons_count": len(prof.learned_lessons_json or []),
                     }, True
                 return CompanionService.get_full_state(db, user), True
+
+            # --- 11. PDF Studio (Multi-PDF Merge, Blank-Space Packing, Watermark & Ads) ---
+            if name == "pdf_studio":
+                res = PdfStudioService.merge_and_pack(
+                    user_id=user.id,
+                    workspace_id=workspace_id,
+                    input_paths=list(args.get("input_paths") or []) or None,
+                    output_path=str(args.get("output_path") or "merged_print_ready.pdf"),
+                    compact_pack=bool(args.get("compact_pack", True)),
+                    watermark_text=str(args.get("watermark_text") or ""),
+                    ad_header=str(args.get("ad_header") or ""),
+                    ad_footer=str(args.get("ad_footer") or ""),
+                    brand_subline=str(args.get("brand_subline") or ""),
+                )
+                if res.get("path"):
+                    if res["path"] not in files_changed:
+                        files_changed.append(res["path"])
+                    _track_media(res["path"], "pdf_merge")
+                return res, True
 
             return {"error": f"Unknown tool '{name}'"}, False
         except BarbarikError as exc:
