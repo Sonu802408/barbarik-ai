@@ -46,7 +46,9 @@ import {
   enrollBossVoice,
   getFemaleVoices,
   getSavedBossVoiceProfile,
+  isPureStopCommand,
   primeSpeechSynthesis,
+  shouldTriggerBargeIn,
   speakAsFemale,
   startLiveVoiceMatcher,
   startVoiceListening,
@@ -521,14 +523,13 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     setIsSpeaking(false);
     setSpeakingMsgId(null);
     setErrorBanner(null);
-    setAmbientNotice(null);
     setLiveTranscript("");
 
     if (voiceMatcherRef.current) {
       voiceMatcherRef.current.stop();
       voiceMatcherRef.current = null;
     }
-    if (bossVoiceProfileRef.current && roomAwareRef.current) {
+    if (roomAwareRef.current) {
       void startLiveVoiceMatcher(bossVoiceProfileRef.current).then((matcher) => {
         if (isListeningRef.current) {
           voiceMatcherRef.current = matcher;
@@ -550,7 +551,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         setIsListening(false);
         const matcher = voiceMatcherRef.current;
         voiceMatcherRef.current = null;
-        const sim = matcher?.getRecentSimilarity() ?? null;
+        const snapshot = matcher?.getSnapshot() ?? null;
         matcher?.stop();
 
         const trimmedSpeech = finalText.trim();
@@ -559,9 +560,10 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         const decision = classifyAmbientSpeech({
           transcript: trimmedSpeech,
           confidence,
-          voiceSimilarity: sim,
+          voiceSnapshot: snapshot,
           hasVoiceProfile: Boolean(bossVoiceProfileRef.current),
           roomAwareMode: roomAwareRef.current,
+          isContinuousCall: voiceCallRef.current,
         });
 
         if (decision.action === "ignore_noise") {
@@ -574,10 +576,11 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
           const updated = [...ambientLogsRef.current, nextEntry].slice(-8);
           ambientLogsRef.current = updated;
           setAmbientLogs(updated);
-          setAmbientNotice(`Room aware (${decision.reason}): silently noted without interrupting`);
+          setAmbientNotice(`TV / Room Guard (${decision.reason})`);
           return;
         }
 
+        setAmbientNotice(null);
         const ambientSnapshot =
           ambientLogsRef.current.length > 0
             ? "[AMBIENT_ROOM_CONTEXT — recent overheard environment speech before Boss spoke]:\n" +
@@ -632,7 +635,8 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
   beginListeningRef.current = beginListening;
 
-  // Real-time Barge-In Listener: interrupt speaking mid-sentence when Boss starts talking
+  // Real-time Barge-In Listener: interrupt speaking ONLY when Boss speaks (or explicit Barbarik stop command),
+  // ignoring TV / room noise and speaker echo
   useEffect(() => {
     if (!isSpeaking || !voiceCallActive || streaming || isListening || voiceBlocked) {
       if (bargeInRecRef.current) {
@@ -642,25 +646,56 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       return;
     }
 
+    let cancelled = false;
+    let bargeMatcher: LiveVoiceMatcherHandle | null = null;
+    if (roomAwareRef.current) {
+      void startLiveVoiceMatcher(bossVoiceProfileRef.current).then((matcher) => {
+        if (cancelled) {
+          matcher?.stop();
+        } else {
+          bargeMatcher = matcher;
+        }
+      });
+    }
+
     const handle = startVoiceListening({
       lang: voiceLangRef.current,
       bargeInMode: true,
-      onBargeIn: () => {
+      onBargeIn: (heardText) => {
         if (!isSpeakingRef.current) return;
+        const snapshot = bargeMatcher?.getSnapshot() ?? null;
+        const allowInterrupt = shouldTriggerBargeIn({
+          transcript: heardText,
+          voiceSnapshot: snapshot,
+          hasVoiceProfile: Boolean(bossVoiceProfileRef.current),
+          roomAwareMode: roomAwareRef.current,
+        });
+        if (!allowInterrupt) {
+          return;
+        }
+
+        const pureStop = isPureStopCommand(heardText);
         stopSpeaking();
         isSpeakingRef.current = false;
         setIsSpeaking(false);
         setSpeakingMsgId(null);
+        bargeMatcher?.stop();
+        bargeMatcher = null;
         bargeInRecRef.current?.abort();
         bargeInRecRef.current = null;
+
+        if (pureStop) {
+          setAmbientNotice("Ruk gayi Boss — aage boliye kya karna hai.");
+        }
+
         setTimeout(() => {
           if (voiceCallRef.current && !isListeningRef.current && !isSendingRef.current) {
             beginListeningRef.current?.();
           }
-        }, 60);
+        }, pureStop ? 280 : 140);
       },
       onFinal: () => {
-        // bargeInMode handles interruption in onBargeIn
+        // bargeInMode handles verified interruption in onBargeIn
       },
       onEnd: () => {
         bargeInRecRef.current = null;
@@ -671,12 +706,15 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       bargeInRecRef.current = handle;
     }
     return () => {
+      cancelled = true;
+      bargeMatcher?.stop();
+      bargeMatcher = null;
       handle?.abort();
       bargeInRecRef.current = null;
     };
   }, [isSpeaking, voiceCallActive, streaming, isListening, voiceBlocked]);
 
-  // Continuous Hands-Free Talk loop: auto-listen whenever Voice Talk is ON and idle
+  // Continuous Hands-Free Talk loop: auto-listen after post-TTS echo settles
   useEffect(() => {
     if (!voiceCallActive || streaming || busyAction || isSpeaking || isListening || voiceBlocked) {
       return;
@@ -690,13 +728,14 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       ) {
         beginListeningRef.current?.();
       }
-    }, 260);
+    }, 520);
     return () => clearTimeout(timer);
   }, [voiceCallActive, streaming, busyAction, isSpeaking, isListening, voiceBlocked]);
 
   const handleToggleMic = () => {
     primeSpeechSynthesis();
     setVoiceBlocked(false);
+    setAmbientNotice(null);
     if (isSpeaking) {
       stopSpeaking();
       isSpeakingRef.current = false;
@@ -727,6 +766,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       isListeningRef.current = false;
       setIsListening(false);
       setLiveTranscript("");
+      setAmbientNotice(null);
       stopSpeaking();
       isSpeakingRef.current = false;
       setIsSpeaking(false);
@@ -737,6 +777,11 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     voiceCallRef.current = true;
     setVoiceReplyEnabled(true);
     voiceReplyRef.current = true;
+    if (roomAwareRef.current && !bossVoiceProfileRef.current) {
+      setAmbientNotice(
+        "TV Guard ON: Continuous Talk mein 'Barbarik...' bolkar command dein, ya 3.5-sec 'Train Voice ID' set karein."
+      );
+    }
   };
 
   const handleEnrollBossVoice = async () => {

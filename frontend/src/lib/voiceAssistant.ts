@@ -105,14 +105,28 @@ const FEMALE_PRIORITY_ENGLISH = [
 const HINGLISH_HINT_RE =
   /\b(kya|kaise|kyu|kyon|bhai|yaar|bata|batao|samjha|karo|karna|chahiye|bana|banao|mera|meri|mere|tera|teri|hai|hain|nahi|nhi|haan|han|sun|bolo|bol|awaj|ladki|kar|raha|rahi|hoon|hun|aap|tum|acha|accha|theek|thik|boss|sonu)\b/i;
 
-const WAKE_OR_DIRECT_ADDRESS_RE =
-  /\b(barbarik|sonu|boss|hey|hello|suno|sun na|ok ai|sun|madam|laptop|computer|volume|brightness|battery|screenshot|open|kholo|khol|banao|create|project|ram|cpu|disk)\b/i;
+const STRICT_WAKE_RE =
+  /\b(barbarik|hey\s+barbarik|ok\s+barbarik|hi\s+barbarik|sun\s+barbarik|suno\s+barbarik|barbarik\s+ji|hey\s+ai|ok\s+ai|sun\s+ai|suno\s+ai)\b/i;
 
 const THIRD_PARTY_CHATTER_RE =
   /\b(bhai|bro|mummy|papa|didi|bhaiya|sir|mam|uncle|aunty|rahul|amit|rohit|aman|ankit|priya|neha|vikas|pooja|arjun)\b/i;
 
-const INTERRUPT_CMD_RE =
-  /\b(stop|ruko|wait|chup|bas|pause|band|sun|suno|sonu|boss|hello|hey|barbarik)\b/i;
+const TV_MEDIA_HINT_RE =
+  /\b(breaking news|headlines|subscribe|like and share|bell icon|sponsored|advertisement|order now|call now|namaskar dosto|swagat hai|aaj ke samachar|taza khabar|match summary|wicket|innings|episode|promo|serial|commercial|channel ko)\b/i;
+
+const INTERRUPT_WAKE_OR_STOP_RE =
+  /\b(barbarik|stop\s+speaking|stop\s+talking|barbarik\s+stop|barbarik\s+ruko|ruko\s+barbarik|stop\s+barbarik|chup\s+raho|bas\s+karo|band\s+karo)\b/i;
+
+const PURE_STOP_CMD_RE =
+  /^(?:hey\s+|ok\s+|sun\s+|suno\s+)?(?:barbarik\s*)?(?:stop|ruko|wait|chup|chup\s+raho|bas|bas\s+karo|band\s+karo|stop\s+speaking|stop\s+talking)(?:\s+barbarik)?[.!?]*$/i;
+
+export function isStrictWakeCommand(text: string): boolean {
+  return STRICT_WAKE_RE.test(text);
+}
+
+export function isPureStopCommand(text: string): boolean {
+  return PURE_STOP_CMD_RE.test(text.trim());
+}
 
 function isMaleVoice(name: string): boolean {
   const lower = name.toLowerCase();
@@ -265,24 +279,64 @@ function splitIntoSpeechChunks(text: string, maxLen = 190): string[] {
 
 let activeSpeechSessionId = 0;
 let activeSpokenText = "";
+let lastSpokenText = "";
+let lastSpokenEndedAt = 0;
+let speechStartedAt = 0;
 
 export function getActiveSpokenText(): string {
   return activeSpokenText;
 }
 
+export function getSpeechStartedAt(): number {
+  return speechStartedAt;
+}
+
+function archiveActiveSpokenText(): void {
+  if (activeSpokenText) {
+    lastSpokenText = activeSpokenText;
+    lastSpokenEndedAt = Date.now();
+  }
+  activeSpokenText = "";
+}
+
+function normalizeEchoWords(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0900-\u097f\s]/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
 export function isEchoOfCurrentSpeech(heardText: string, spokenText = activeSpokenText): boolean {
   const cleanHeard = heardText.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, " ").trim();
   if (!cleanHeard) return true;
-  if (INTERRUPT_CMD_RE.test(cleanHeard) && cleanHeard.split(/\s+/).length <= 3) {
+  if (INTERRUPT_WAKE_OR_STOP_RE.test(cleanHeard)) {
     return false;
   }
-  if (!spokenText) return false;
-  const cleanSpoken = spokenText.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, " ");
-  const heardWords = cleanHeard.split(/\s+/).filter((w) => w.length >= 2);
+
+  const candidateTexts: string[] = [];
+  if (spokenText) candidateTexts.push(spokenText);
+  if (lastSpokenText && Date.now() - lastSpokenEndedAt <= 3800) {
+    candidateTexts.push(lastSpokenText);
+  }
+  if (candidateTexts.length === 0) return false;
+
+  const heardWords = normalizeEchoWords(cleanHeard);
   if (heardWords.length === 0) return true;
-  const spokenSet = new Set(cleanSpoken.split(/\s+/));
-  const overlap = heardWords.filter((w) => spokenSet.has(w)).length;
-  return overlap / heardWords.length >= 0.65;
+
+  for (const candidate of candidateTexts) {
+    const cleanSpoken = candidate.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, " ");
+    if (cleanHeard.length >= 4 && cleanSpoken.includes(cleanHeard)) {
+      return true;
+    }
+    const spokenSet = new Set(cleanSpoken.split(/\s+/));
+    const overlap = heardWords.filter((w) => spokenSet.has(w)).length;
+    if (overlap / heardWords.length >= 0.55) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function primeSpeechSynthesis(): void {
@@ -299,7 +353,7 @@ export function primeSpeechSynthesis(): void {
 
 export function stopSpeaking(): void {
   activeSpeechSessionId += 1;
-  activeSpokenText = "";
+  archiveActiveSpokenText();
   if (isSpeechSynthesisSupported()) {
     window.speechSynthesis.cancel();
   }
@@ -333,7 +387,7 @@ export function speakAsFemale(
 
   const chunks = splitIntoSpeechChunks(speakable);
   if (chunks.length === 0) {
-    activeSpokenText = "";
+    archiveActiveSpokenText();
     options?.onEnd?.();
     return;
   }
@@ -354,7 +408,7 @@ export function speakAsFemale(
   const speakNext = () => {
     if (sessionId !== activeSpeechSessionId) return;
     if (index >= chunks.length) {
-      activeSpokenText = "";
+      archiveActiveSpokenText();
       options?.onEnd?.();
       return;
     }
@@ -373,6 +427,7 @@ export function speakAsFemale(
       if (sessionId !== activeSpeechSessionId) return;
       if (!started) {
         started = true;
+        speechStartedAt = Date.now();
         options?.onStart?.();
       }
     };
@@ -383,7 +438,7 @@ export function speakAsFemale(
     };
     utterance.onerror = () => {
       if (sessionId !== activeSpeechSessionId) return;
-      activeSpokenText = "";
+      archiveActiveSpokenText();
       options?.onEnd?.();
     };
 
@@ -518,20 +573,33 @@ export async function enrollBossVoice(
       throw new Error("Aapki awaz clear record nahi hui — mic ke paas 3-4 second bol kar dubara try karein.");
     }
 
+    // Keep near-mic active voice frames above 35% of peak RMS so background TV doesn't dilute the print
+    const peakObservedRms = Math.max(...rmsValues);
+    const activeFloor = Math.max(0.018, peakObservedRms * 0.35);
+    const strongIndices = rmsValues
+      .map((val, idx) => (val >= activeFloor ? idx : -1))
+      .filter((idx) => idx >= 0);
+    const chosenIndices = strongIndices.length >= 6 ? strongIndices : vectors.map((_, idx) => idx);
+
     const avgVec = new Array<number>(vectors[0].length).fill(0);
-    for (const v of vectors) {
+    let centroidSum = 0;
+    let rmsSum = 0;
+    for (const idx of chosenIndices) {
+      const v = vectors[idx];
       for (let i = 0; i < avgVec.length; i += 1) avgVec[i] += v[i];
+      centroidSum += centroids[idx];
+      rmsSum += rmsValues[idx];
     }
     const norm = Math.sqrt(avgVec.reduce((acc, v) => acc + v * v, 0)) || 1;
     const normalized = avgVec.map((v) => v / norm);
-    const avgCentroid = centroids.reduce((a, b) => a + b, 0) / centroids.length;
-    const avgRms = rmsValues.reduce((a, b) => a + b, 0) / rmsValues.length;
+    const avgCentroid = centroidSum / chosenIndices.length;
+    const avgRms = rmsSum / chosenIndices.length;
 
     const profile: BossVoiceProfile = {
       vector: normalized,
       centroidHz: Math.round(avgCentroid),
       rmsBaseline: Number(avgRms.toFixed(4)),
-      samplesCount: vectors.length,
+      samplesCount: chosenIndices.length,
       enrolledAt: new Date().toISOString(),
     };
     localStorage.setItem(BOSS_VOICEPRINT_STORAGE_KEY, JSON.stringify(profile));
@@ -542,15 +610,24 @@ export async function enrollBossVoice(
   }
 }
 
+export interface LiveVoiceSnapshot {
+  similarity: number | null;
+  rmsRatio: number | null;
+  avgRms: number;
+  peakRms: number;
+  voicedFrames: number;
+}
+
 export interface LiveVoiceMatcherHandle {
   getRecentSimilarity: () => number | null;
+  getSnapshot: () => LiveVoiceSnapshot;
   stop: () => void;
 }
 
 export async function startLiveVoiceMatcher(
   profile: BossVoiceProfile | null
 ): Promise<LiveVoiceMatcherHandle | null> {
-  if (!profile || !navigator.mediaDevices?.getUserMedia) return null;
+  if (!navigator.mediaDevices?.getUserMedia) return null;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -565,6 +642,10 @@ export async function startLiveVoiceMatcher(
     const freqData = new Uint8Array(analyser.frequencyBinCount);
     const timeData = new Uint8Array(analyser.fftSize);
     const recentScores: number[] = [];
+    const recentRms: number[] = [];
+    let peakRms = 0;
+
+    const rmsGate = profile ? Math.max(0.012, profile.rmsBaseline * 0.28) : 0.012;
 
     const timer = setInterval(() => {
       analyser.getByteTimeDomainData(timeData);
@@ -574,27 +655,52 @@ export async function startLiveVoiceMatcher(
         sq += centered * centered;
       }
       const rms = Math.sqrt(sq / timeData.length);
-      if (rms > Math.max(0.012, profile.rmsBaseline * 0.3)) {
-        analyser.getByteFrequencyData(freqData);
-        const feat = extractAcousticFeatures(freqData, ctx.sampleRate);
-        if (feat.centroidHz > 120) {
-          const cos = cosineSimilarity(feat.vector, profile.vector);
-          const centroidFactor = Math.max(
-            0,
-            1 - Math.abs(feat.centroidHz - profile.centroidHz) / Math.max(profile.centroidHz, 600)
-          );
-          const score = cos * 0.72 + centroidFactor * 0.28;
-          recentScores.push(score);
-          if (recentScores.length > 18) recentScores.shift();
+      if (rms > peakRms) peakRms = rms;
+
+      if (rms > rmsGate) {
+        recentRms.push(rms);
+        if (recentRms.length > 20) recentRms.shift();
+
+        if (profile) {
+          analyser.getByteFrequencyData(freqData);
+          const feat = extractAcousticFeatures(freqData, ctx.sampleRate);
+          if (feat.centroidHz > 120) {
+            const cos = cosineSimilarity(feat.vector, profile.vector);
+            const centroidFactor = Math.max(
+              0,
+              1 - Math.abs(feat.centroidHz - profile.centroidHz) / Math.max(profile.centroidHz, 600)
+            );
+            const score = cos * 0.74 + centroidFactor * 0.26;
+            recentScores.push(score);
+            if (recentScores.length > 20) recentScores.shift();
+          }
         }
       }
-    }, 90);
+    }, 85);
+
+    const buildSnapshot = (): LiveVoiceSnapshot => {
+      const avgRms =
+        recentRms.length > 0 ? recentRms.reduce((a, b) => a + b, 0) / recentRms.length : 0;
+      const similarity =
+        profile && recentScores.length > 0
+          ? recentScores.reduce((a, b) => a + b, 0) / recentScores.length
+          : null;
+      const rmsRatio =
+        profile && profile.rmsBaseline > 0 && recentRms.length > 0
+          ? Math.max(peakRms, avgRms) / profile.rmsBaseline
+          : null;
+      return {
+        similarity,
+        rmsRatio,
+        avgRms,
+        peakRms,
+        voicedFrames: recentRms.length,
+      };
+    };
 
     return {
-      getRecentSimilarity: () => {
-        if (recentScores.length === 0) return null;
-        return recentScores.reduce((a, b) => a + b, 0) / recentScores.length;
-      },
+      getRecentSimilarity: () => buildSnapshot().similarity,
+      getSnapshot: buildSnapshot,
       stop: () => {
         clearInterval(timer);
         stream.getTracks().forEach((t) => t.stop());
@@ -606,17 +712,71 @@ export async function startLiveVoiceMatcher(
   }
 }
 
+export function shouldTriggerBargeIn(params: {
+  transcript: string;
+  voiceSnapshot?: LiveVoiceSnapshot | null;
+  hasVoiceProfile: boolean;
+  roomAwareMode: boolean;
+}): boolean {
+  const clean = params.transcript.trim();
+  if (!clean) return false;
+  if (speechStartedAt > 0 && Date.now() - speechStartedAt < 350) {
+    return false;
+  }
+  if (isEchoOfCurrentSpeech(clean)) {
+    return false;
+  }
+
+  const words = clean.split(/\s+/).filter(Boolean);
+  const explicitWakeOrStop = INTERRUPT_WAKE_OR_STOP_RE.test(clean);
+  const snap = params.voiceSnapshot;
+
+  if (!params.roomAwareMode) {
+    if (explicitWakeOrStop) return true;
+    return words.length >= 2 && (snap == null || snap.voicedFrames === 0 || snap.peakRms >= 0.016);
+  }
+
+  if (params.hasVoiceProfile) {
+    if (explicitWakeOrStop && (snap == null || snap.voicedFrames === 0 || snap.peakRms >= 0.014)) {
+      return true;
+    }
+    if (
+      snap &&
+      snap.similarity !== null &&
+      snap.similarity >= 0.75 &&
+      (snap.rmsRatio ?? 0) >= 0.65 &&
+      words.length >= 2
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  // Room Aware ON without trained Boss Voice ID: NEVER interrupt TTS on random TV dialogue;
+  // only allow explicit wake/stop commands ("Barbarik", "Barbarik ruko", "Chup raho", "Bas karo", "Stop speaking").
+  if (explicitWakeOrStop) {
+    return snap == null || snap.voicedFrames === 0 || snap.peakRms >= 0.015;
+  }
+  return false;
+}
+
 export function classifyAmbientSpeech(params: {
   transcript: string;
   confidence: number;
-  voiceSimilarity: number | null;
+  voiceSimilarity?: number | null;
+  voiceSnapshot?: LiveVoiceSnapshot | null;
   hasVoiceProfile: boolean;
   roomAwareMode: boolean;
+  isContinuousCall?: boolean;
 }): AmbientDecision {
   const clean = params.transcript.trim();
   const words = clean.split(/\s+/).filter(Boolean);
 
-  if (clean.length < 2 || (params.confidence > 0 && params.confidence < 0.4 && words.length < 2)) {
+  if (isEchoOfCurrentSpeech(clean)) {
+    return { action: "ignore_noise", speakerLabel: "Other Person", reason: "Speaker echo ignored" };
+  }
+
+  if (clean.length < 2 || (params.confidence > 0 && params.confidence < 0.48 && words.length < 4)) {
     return { action: "ignore_noise", speakerLabel: "Other Person", reason: "Low confidence background sound" };
   }
 
@@ -624,31 +784,77 @@ export function classifyAmbientSpeech(params: {
     return { action: "respond", speakerLabel: "Boss", reason: "Direct talk mode" };
   }
 
-  const mentionsDirectAddress = WAKE_OR_DIRECT_ADDRESS_RE.test(clean);
-  const soundsLikeOtherPersonChatter = THIRD_PARTY_CHATTER_RE.test(clean) && !mentionsDirectAddress;
+  const hasStrictWake = STRICT_WAKE_RE.test(clean);
+  const soundsLikeTVOrThirdParty =
+    (THIRD_PARTY_CHATTER_RE.test(clean) || TV_MEDIA_HINT_RE.test(clean)) && !hasStrictWake;
 
-  if (soundsLikeOtherPersonChatter) {
+  if (soundsLikeTVOrThirdParty) {
     return {
       action: "ambient_observe",
       speakerLabel: "Other Person",
-      reason: "Third-party conversation observed silently",
+      reason: "TV / third-party chatter ignored",
     };
   }
 
-  if (params.hasVoiceProfile && params.voiceSimilarity !== null) {
-    if (params.voiceSimilarity < 0.66 && !mentionsDirectAddress) {
+  if (params.hasVoiceProfile) {
+    const snap = params.voiceSnapshot;
+    const sim = snap ? snap.similarity : (params.voiceSimilarity ?? null);
+    const rmsRatio = snap ? snap.rmsRatio : null;
+    const voicedFrames = snap ? snap.voicedFrames : sim !== null ? 1 : 0;
+
+    if (!hasStrictWake && (voicedFrames === 0 || sim === null)) {
       return {
         action: "ambient_observe",
         speakerLabel: "Other Person",
-        reason: `Voice ID mismatch (${Math.round(params.voiceSimilarity * 100)}%)`,
+        reason: "Weak / distant room sound ignored",
       };
     }
+
+    if (sim !== null) {
+      if (!hasStrictWake && sim < 0.74) {
+        return {
+          action: "ambient_observe",
+          speakerLabel: "Other Person",
+          reason: `Voice ID mismatch (${Math.round(sim * 100)}%)`,
+        };
+      }
+      if (!hasStrictWake && rmsRatio !== null && rmsRatio < 0.45) {
+        return {
+          action: "ambient_observe",
+          speakerLabel: "Other Person",
+          reason: "Distant TV / low-volume background ignored",
+        };
+      }
+      if (hasStrictWake && sim < 0.56) {
+        return {
+          action: "ambient_observe",
+          speakerLabel: "Other Person",
+          reason: `Distant TV wake mismatch (${Math.round(sim * 100)}%)`,
+        };
+      }
+    }
+
+    return {
+      action: "respond",
+      speakerLabel: "Boss",
+      reason: hasStrictWake ? "Boss wake command verified" : "Boss Voice ID verified",
+    };
+  }
+
+  // Room Aware ON in continuous hands-free mode WITHOUT a trained Voice ID:
+  // Require strict AI wake word ("Barbarik..." / "Hey AI...") so background TV never hijacks commands.
+  if (params.isContinuousCall && !hasStrictWake) {
+    return {
+      action: "ambient_observe",
+      speakerLabel: "Other Person",
+      reason: "TV Guard: say 'Barbarik...' or Train Voice ID",
+    };
   }
 
   return {
     action: "respond",
     speakerLabel: "Boss",
-    reason: mentionsDirectAddress ? "Direct address detected" : "Boss voice confirmed",
+    reason: hasStrictWake ? "Direct wake address detected" : "Manual mic speech confirmed",
   };
 }
 
@@ -745,6 +951,20 @@ export function startVoiceListening(options: {
   };
 
   rec.onresult = (ev) => {
+    if (options.bargeInMode) {
+      const startIdx = Math.max(0, ev.resultIndex || 0);
+      const bargeParts: string[] = [];
+      for (let i = startIdx; i < ev.results.length; i += 1) {
+        const t = ev.results[i]?.[0]?.transcript?.trim();
+        if (t) bargeParts.push(t);
+      }
+      const bargeSegment = bargeParts.join(" ").trim();
+      if (bargeSegment.length >= 2 && !isEchoOfCurrentSpeech(bargeSegment)) {
+        options.onBargeIn?.(bargeSegment);
+      }
+      return;
+    }
+
     const parts: string[] = [];
     let confSum = 0;
     let confCount = 0;
@@ -761,13 +981,6 @@ export function startVoiceListening(options: {
     const avgConf = confCount > 0 ? confSum / confCount : 0;
 
     if (combined) {
-      if (options.bargeInMode) {
-        if (!isEchoOfCurrentSpeech(combined) && combined.length >= 2) {
-          options.onBargeIn?.(combined);
-        }
-        return;
-      }
-
       latestTranscript = combined;
       latestConfidence = avgConf;
       options.onInterim?.(combined);
