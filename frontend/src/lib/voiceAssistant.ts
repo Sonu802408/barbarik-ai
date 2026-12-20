@@ -114,11 +114,11 @@ const THIRD_PARTY_CHATTER_RE =
 const TV_MEDIA_HINT_RE =
   /\b(breaking news|headlines|subscribe|like and share|bell icon|sponsored|advertisement|order now|call now|namaskar dosto|swagat hai|aaj ke samachar|taza khabar|match summary|wicket|innings|episode|promo|serial|commercial|channel ko)\b/i;
 
-const INTERRUPT_WAKE_OR_STOP_RE =
-  /\b(barbarik|stop\s+speaking|stop\s+talking|barbarik\s+stop|barbarik\s+ruko|ruko\s+barbarik|stop\s+barbarik|chup\s+raho|bas\s+karo|band\s+karo)\b/i;
+const EXPLICIT_BARGE_STOP_RE =
+  /\b(barbarik\s+ruko|barbarik\s+stop|stop\s+barbarik|ruko\s+barbarik|hey\s+barbarik\s+(?:stop|ruko)|stop\s+speaking|stop\s+talking|shut\s+up|chup\s+raho|chup\s+ho\s+jao|bas\s+karo|band\s+karo|ruk\s+jao)\b/i;
 
 const PURE_STOP_CMD_RE =
-  /^(?:hey\s+|ok\s+|sun\s+|suno\s+)?(?:barbarik\s*)?(?:stop|ruko|wait|chup|chup\s+raho|bas|bas\s+karo|band\s+karo|stop\s+speaking|stop\s+talking)(?:\s+barbarik)?[.!?]*$/i;
+  /^(?:hey\s+|ok\s+|sun\s+|suno\s+)?(?:barbarik\s*)?(?:stop|ruko|ruk\s+jao|chup|chup\s+raho|chup\s+ho\s+jao|bas|bas\s+karo|band\s+karo|stop\s+speaking|stop\s+talking|shut\s+up)(?:\s+barbarik)?[.!?]*$/i;
 
 export function isStrictWakeCommand(text: string): boolean {
   return STRICT_WAKE_RE.test(text);
@@ -311,13 +311,10 @@ function normalizeEchoWords(text: string): string[] {
 export function isEchoOfCurrentSpeech(heardText: string, spokenText = activeSpokenText): boolean {
   const cleanHeard = heardText.toLowerCase().replace(/[^a-z0-9\u0900-\u097f\s]/g, " ").trim();
   if (!cleanHeard) return true;
-  if (INTERRUPT_WAKE_OR_STOP_RE.test(cleanHeard)) {
-    return false;
-  }
 
   const candidateTexts: string[] = [];
   if (spokenText) candidateTexts.push(spokenText);
-  if (lastSpokenText && Date.now() - lastSpokenEndedAt <= 3800) {
+  if (lastSpokenText && Date.now() - lastSpokenEndedAt <= 2800) {
     candidateTexts.push(lastSpokenText);
   }
   if (candidateTexts.length === 0) return false;
@@ -332,7 +329,7 @@ export function isEchoOfCurrentSpeech(heardText: string, spokenText = activeSpok
     }
     const spokenSet = new Set(cleanSpoken.split(/\s+/));
     const overlap = heardWords.filter((w) => spokenSet.has(w)).length;
-    if (overlap / heardWords.length >= 0.55) {
+    if (overlap / heardWords.length >= 0.5) {
       return true;
     }
   }
@@ -353,6 +350,7 @@ export function primeSpeechSynthesis(): void {
 
 export function stopSpeaking(): void {
   activeSpeechSessionId += 1;
+  speechStartedAt = 0;
   archiveActiveSpokenText();
   if (isSpeechSynthesisSupported()) {
     window.speechSynthesis.cancel();
@@ -383,6 +381,7 @@ export function speakAsFemale(
   activeSpeechSessionId += 1;
   const sessionId = activeSpeechSessionId;
   activeSpokenText = speakable;
+  speechStartedAt = Date.now();
   window.speechSynthesis.cancel();
 
   const chunks = splitIntoSpeechChunks(speakable);
@@ -627,7 +626,7 @@ export interface LiveVoiceMatcherHandle {
 export async function startLiveVoiceMatcher(
   profile: BossVoiceProfile | null
 ): Promise<LiveVoiceMatcherHandle | null> {
-  if (!navigator.mediaDevices?.getUserMedia) return null;
+  if (!profile || !navigator.mediaDevices?.getUserMedia) return null;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -720,43 +719,30 @@ export function shouldTriggerBargeIn(params: {
 }): boolean {
   const clean = params.transcript.trim();
   if (!clean) return false;
-  if (speechStartedAt > 0 && Date.now() - speechStartedAt < 350) {
+  if (speechStartedAt > 0 && Date.now() - speechStartedAt < 900) {
     return false;
   }
   if (isEchoOfCurrentSpeech(clean)) {
     return false;
   }
 
-  const words = clean.split(/\s+/).filter(Boolean);
-  const explicitWakeOrStop = INTERRUPT_WAKE_OR_STOP_RE.test(clean);
-  const snap = params.voiceSnapshot;
-
-  if (!params.roomAwareMode) {
-    if (explicitWakeOrStop) return true;
-    return words.length >= 2 && (snap == null || snap.voicedFrames === 0 || snap.peakRms >= 0.016);
+  // Only unmistakable explicit stop phrases interrupt TTS mid-sentence so speaker echo and TV never cut off AI.
+  if (EXPLICIT_BARGE_STOP_RE.test(clean)) {
+    return true;
   }
 
-  if (params.hasVoiceProfile) {
-    if (explicitWakeOrStop && (snap == null || snap.voicedFrames === 0 || snap.peakRms >= 0.014)) {
-      return true;
-    }
-    if (
-      snap &&
-      snap.similarity !== null &&
-      snap.similarity >= 0.75 &&
-      (snap.rmsRatio ?? 0) >= 0.65 &&
-      words.length >= 2
-    ) {
-      return true;
-    }
-    return false;
+  if (
+    params.hasVoiceProfile &&
+    params.voiceSnapshot &&
+    params.voiceSnapshot.voicedFrames >= 3 &&
+    params.voiceSnapshot.similarity !== null &&
+    params.voiceSnapshot.similarity >= 0.78 &&
+    (params.voiceSnapshot.rmsRatio ?? 0) >= 0.65 &&
+    clean.split(/\s+/).filter(Boolean).length >= 3
+  ) {
+    return true;
   }
 
-  // Room Aware ON without trained Boss Voice ID: NEVER interrupt TTS on random TV dialogue;
-  // only allow explicit wake/stop commands ("Barbarik", "Barbarik ruko", "Chup raho", "Bas karo", "Stop speaking").
-  if (explicitWakeOrStop) {
-    return snap == null || snap.voicedFrames === 0 || snap.peakRms >= 0.015;
-  }
   return false;
 }
 
@@ -776,7 +762,7 @@ export function classifyAmbientSpeech(params: {
     return { action: "ignore_noise", speakerLabel: "Other Person", reason: "Speaker echo ignored" };
   }
 
-  if (clean.length < 2 || (params.confidence > 0 && params.confidence < 0.48 && words.length < 4)) {
+  if (clean.length < 2 || (params.confidence > 0 && params.confidence < 0.56 && words.length < 4)) {
     return { action: "ignore_noise", speakerLabel: "Other Person", reason: "Low confidence background sound" };
   }
 
@@ -800,32 +786,26 @@ export function classifyAmbientSpeech(params: {
     const snap = params.voiceSnapshot;
     const sim = snap ? snap.similarity : (params.voiceSimilarity ?? null);
     const rmsRatio = snap ? snap.rmsRatio : null;
-    const voicedFrames = snap ? snap.voicedFrames : sim !== null ? 1 : 0;
+    const voicedFrames = snap ? snap.voicedFrames : sim !== null ? 3 : 0;
 
-    if (!hasStrictWake && (voicedFrames === 0 || sim === null)) {
-      return {
-        action: "ambient_observe",
-        speakerLabel: "Other Person",
-        reason: "Weak / distant room sound ignored",
-      };
-    }
-
-    if (sim !== null) {
-      if (!hasStrictWake && sim < 0.74) {
+    // Only reject when we actually captured enough acoustic voice frames to verify speaker identity;
+    // never drop Boss's fast replies just because audio analyzer warmed up slowly.
+    if (voicedFrames >= 3 && sim !== null) {
+      if (!hasStrictWake && sim < 0.68) {
         return {
           action: "ambient_observe",
           speakerLabel: "Other Person",
           reason: `Voice ID mismatch (${Math.round(sim * 100)}%)`,
         };
       }
-      if (!hasStrictWake && rmsRatio !== null && rmsRatio < 0.45) {
+      if (!hasStrictWake && rmsRatio !== null && rmsRatio < 0.35) {
         return {
           action: "ambient_observe",
           speakerLabel: "Other Person",
           reason: "Distant TV / low-volume background ignored",
         };
       }
-      if (hasStrictWake && sim < 0.56) {
+      if (hasStrictWake && sim < 0.52) {
         return {
           action: "ambient_observe",
           speakerLabel: "Other Person",
@@ -837,24 +817,14 @@ export function classifyAmbientSpeech(params: {
     return {
       action: "respond",
       speakerLabel: "Boss",
-      reason: hasStrictWake ? "Boss wake command verified" : "Boss Voice ID verified",
-    };
-  }
-
-  // Room Aware ON in continuous hands-free mode WITHOUT a trained Voice ID:
-  // Require strict AI wake word ("Barbarik..." / "Hey AI...") so background TV never hijacks commands.
-  if (params.isContinuousCall && !hasStrictWake) {
-    return {
-      action: "ambient_observe",
-      speakerLabel: "Other Person",
-      reason: "TV Guard: say 'Barbarik...' or Train Voice ID",
+      reason: hasStrictWake ? "Boss wake command verified" : "Boss voice confirmed",
     };
   }
 
   return {
     action: "respond",
     speakerLabel: "Boss",
-    reason: hasStrictWake ? "Direct wake address detected" : "Manual mic speech confirmed",
+    reason: hasStrictWake ? "Direct wake address detected" : "Boss speech confirmed",
   };
 }
 

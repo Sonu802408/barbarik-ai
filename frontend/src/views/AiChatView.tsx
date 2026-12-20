@@ -529,7 +529,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       voiceMatcherRef.current.stop();
       voiceMatcherRef.current = null;
     }
-    if (roomAwareRef.current) {
+    if (bossVoiceProfileRef.current && roomAwareRef.current) {
       void startLiveVoiceMatcher(bossVoiceProfileRef.current).then((matcher) => {
         if (isListeningRef.current) {
           voiceMatcherRef.current = matcher;
@@ -635,8 +635,8 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
 
   beginListeningRef.current = beginListening;
 
-  // Real-time Barge-In Listener: interrupt speaking ONLY when Boss speaks (or explicit Barbarik stop command),
-  // ignoring TV / room noise and speaker echo
+  // Real-time Barge-In Listener: starts gently 1.1s after TTS begins (no getUserMedia churn)
+  // and interrupts ONLY on explicit stop commands ("Barbarik ruko", "Stop speaking", "Bas karo", "Chup raho")
   useEffect(() => {
     if (!isSpeaking || !voiceCallActive || streaming || isListening || voiceBlocked) {
       if (bargeInRecRef.current) {
@@ -647,74 +647,65 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     }
 
     let cancelled = false;
-    let bargeMatcher: LiveVoiceMatcherHandle | null = null;
-    if (roomAwareRef.current) {
-      void startLiveVoiceMatcher(bossVoiceProfileRef.current).then((matcher) => {
-        if (cancelled) {
-          matcher?.stop();
-        } else {
-          bargeMatcher = matcher;
-        }
-      });
-    }
-
-    const handle = startVoiceListening({
-      lang: voiceLangRef.current,
-      bargeInMode: true,
-      onBargeIn: (heardText) => {
-        if (!isSpeakingRef.current) return;
-        const snapshot = bargeMatcher?.getSnapshot() ?? null;
-        const allowInterrupt = shouldTriggerBargeIn({
-          transcript: heardText,
-          voiceSnapshot: snapshot,
-          hasVoiceProfile: Boolean(bossVoiceProfileRef.current),
-          roomAwareMode: roomAwareRef.current,
-        });
-        if (!allowInterrupt) {
-          return;
-        }
-
-        const pureStop = isPureStopCommand(heardText);
-        stopSpeaking();
-        isSpeakingRef.current = false;
-        setIsSpeaking(false);
-        setSpeakingMsgId(null);
-        bargeMatcher?.stop();
-        bargeMatcher = null;
-        bargeInRecRef.current?.abort();
-        bargeInRecRef.current = null;
-
-        if (pureStop) {
-          setAmbientNotice("Ruk gayi Boss — aage boliye kya karna hai.");
-        }
-
-        setTimeout(() => {
-          if (voiceCallRef.current && !isListeningRef.current && !isSendingRef.current) {
-            beginListeningRef.current?.();
+    let activeHandle: SpeechRecognizerHandle | null = null;
+    const armTimer = setTimeout(() => {
+      if (cancelled || !isSpeakingRef.current || !voiceCallRef.current) return;
+      activeHandle = startVoiceListening({
+        lang: voiceLangRef.current,
+        bargeInMode: true,
+        onBargeIn: (heardText) => {
+          if (!isSpeakingRef.current) return;
+          const allowInterrupt = shouldTriggerBargeIn({
+            transcript: heardText,
+            hasVoiceProfile: Boolean(bossVoiceProfileRef.current),
+            roomAwareMode: roomAwareRef.current,
+          });
+          if (!allowInterrupt) {
+            return;
           }
-        }, pureStop ? 280 : 140);
-      },
-      onFinal: () => {
-        // bargeInMode handles verified interruption in onBargeIn
-      },
-      onEnd: () => {
-        bargeInRecRef.current = null;
-      },
-    });
 
-    if (handle) {
-      bargeInRecRef.current = handle;
-    }
+          const pureStop = isPureStopCommand(heardText);
+          stopSpeaking();
+          isSpeakingRef.current = false;
+          setIsSpeaking(false);
+          setSpeakingMsgId(null);
+          bargeInRecRef.current?.abort();
+          bargeInRecRef.current = null;
+
+          if (pureStop) {
+            setAmbientNotice("Ruk gayi Boss — aage boliye kya karna hai.");
+          }
+
+          setTimeout(() => {
+            if (voiceCallRef.current && !isListeningRef.current && !isSendingRef.current) {
+              beginListeningRef.current?.();
+            }
+          }, pureStop ? 350 : 180);
+        },
+        onFinal: () => {
+          // bargeInMode handles verified interruption in onBargeIn
+        },
+        onEnd: () => {
+          bargeInRecRef.current = null;
+        },
+      });
+      if (activeHandle && !cancelled) {
+        bargeInRecRef.current = activeHandle;
+      } else {
+        activeHandle?.abort();
+      }
+    }, 1100);
+
     return () => {
       cancelled = true;
-      bargeMatcher?.stop();
-      bargeMatcher = null;
-      handle?.abort();
+      clearTimeout(armTimer);
+      activeHandle?.abort();
+      bargeInRecRef.current?.abort();
       bargeInRecRef.current = null;
     };
   }, [isSpeaking, voiceCallActive, streaming, isListening, voiceBlocked]);
 
-  // Continuous Hands-Free Talk loop: auto-listen after post-TTS echo settles
+  // Continuous Hands-Free Talk loop: auto-listen with steady cooldown so mic never blinks rapidly
   useEffect(() => {
     if (!voiceCallActive || streaming || busyAction || isSpeaking || isListening || voiceBlocked) {
       return;
@@ -728,7 +719,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       ) {
         beginListeningRef.current?.();
       }
-    }, 520);
+    }, 850);
     return () => clearTimeout(timer);
   }, [voiceCallActive, streaming, busyAction, isSpeaking, isListening, voiceBlocked]);
 
@@ -779,7 +770,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     voiceReplyRef.current = true;
     if (roomAwareRef.current && !bossVoiceProfileRef.current) {
       setAmbientNotice(
-        "TV Guard ON: Continuous Talk mein 'Barbarik...' bolkar command dein, ya 3.5-sec 'Train Voice ID' set karein."
+        "Continuous Talk ON — bolna shuru karein. (TV/background filter strong karne ke liye 'Train Voice ID' ON kar sakte hain)"
       );
     }
   };
@@ -2156,7 +2147,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
                 }
                 className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition ${
                   voiceCallActive
-                    ? "border-rose-500/60 bg-rose-500/25 text-rose-200 animate-pulse"
+                    ? "border-rose-500/60 bg-rose-500/25 text-rose-200"
                     : "border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20"
                 }`}
               >
@@ -2171,12 +2162,12 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
                 title={isListening ? "Stop listening & send" : "Ek baar bolne ke liye dabao"}
                 className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition disabled:opacity-50 ${
                   isListening && !voiceCallActive
-                    ? "border-rose-500/60 bg-rose-500/25 text-rose-200 animate-pulse"
+                    ? "border-rose-500/60 bg-rose-500/25 text-rose-200"
                     : "border-slate-700 bg-obsidian-900 text-slate-200 hover:border-pink-500/50 hover:text-pink-200"
                 }`}
               >
-                {isListening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                {isListening ? "Send Mic" : "Speak"}
+                {isListening && !voiceCallActive ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                {isListening && !voiceCallActive ? "Send Mic" : "Speak"}
               </button>
             </div>
 
