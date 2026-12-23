@@ -415,3 +415,98 @@ def test_pdf_studio_12_pdf_upload_compact_pack_watermark_and_ad(
     os.environ["AI_PROVIDER"] = "none"
     os.environ["GEMINI_API_KEY"] = ""
     get_settings.cache_clear()
+
+
+def test_video_studio_multi_youtube_cut_paste_split_reorder_and_script(test_client, monkeypatch):
+    import asyncio
+    import uuid
+    from app.services.video_studio_service import (
+        VideoStudioService,
+        extract_all_youtube_urls,
+        extract_youtube_id,
+    )
+
+    assert extract_youtube_id("https://youtu.be/dQw4w9WgXcQ?t=10") == "dQw4w9WgXcQ"
+    assert extract_youtube_id("https://www.youtube.com/shorts/abcdefghijk") == "abcdefghijk"
+    extracted = extract_all_youtube_urls(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ https://youtu.be/9bZkp7q19f0"
+    )
+    assert len(extracted) == 2
+
+    async def fake_meta(url_or_id: str):
+        vid = extract_youtube_id(url_or_id)
+        return {
+            "video_id": vid,
+            "url": f"https://www.youtube.com/watch?v={vid}",
+            "embed_url": f"https://www.youtube.com/embed/{vid}",
+            "thumbnail_url": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            "title": f"Demo Video {vid}",
+            "author": "Tech Karma",
+        }
+
+    monkeypatch.setattr("app.services.video_studio_service.fetch_youtube_metadata", fake_meta)
+
+    uid = "test_user_vid"
+    wid = f"vid_ws_{uuid.uuid4().hex[:8]}"
+
+    res1 = asyncio.run(
+        VideoStudioService.apply_action(
+            user_id=uid,
+            workspace_id=wid,
+            action="cut_and_paste",
+            project_name="My 3-Video Mix",
+            video_urls=[
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                "https://youtu.be/9bZkp7q19f0",
+                "https://www.youtube.com/shorts/abcdefghijk",
+            ],
+            clips=[
+                {"video_url": "1", "start": "0:10", "end": "0:40", "label": "Intro"},
+                {"video_url": "2", "start": "1:05", "end": "1:35", "label": "Main Part"},
+                {"video_url": "https://www.youtube.com/shorts/abcdefghijk", "start": "0:05", "end": "0:25", "label": "Outro"},
+            ],
+        )
+    )
+    assert res1["sources_count"] == 3
+    assert res1["clips_count"] == 3
+    assert res1["total_duration_sec"] == 80.0
+
+    # Split clip 1, update clip 3, reorder
+    res2 = asyncio.run(
+        VideoStudioService.apply_action(
+            user_id=uid,
+            workspace_id=wid,
+            action="split_clip",
+            clip_index=1,
+            split_at="0:25",
+        )
+    )
+    assert res2["clips_count"] == 4
+
+    res3 = asyncio.run(
+        VideoStudioService.apply_action(
+            user_id=uid,
+            workspace_id=wid,
+            action="reorder_clips",
+            order=[2, 1, 4, 3],
+        )
+    )
+    assert res3["project"]["clips"][0]["label"].endswith("(B)")
+
+    reg = test_client.post(
+        "/api/v1/auth/register",
+        json={"email": "video_boss@barbarik.ai", "full_name": "Sonu Boss", "password": "StrongPassword123!"},
+    )
+    assert reg.status_code == 201
+    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    script_res = test_client.post(
+        "/api/v1/video-studio/export-script",
+        headers=headers,
+        json={"project": res3["project"], "platform": "windows"},
+    )
+    assert script_res.status_code == 200
+    body = script_res.json()
+    assert body["filename"] == "barbarik_youtube_cut_paste.bat"
+    assert "yt-dlp" in body["script"]
+    assert "ffmpeg" in body["script"]
+

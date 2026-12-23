@@ -4,6 +4,7 @@ export type NavSectionId =
   | "projects"
   | "project_workspace"
   | "ai_chat"
+  | "video_studio"
   | "gadget_engine"
   | "studio_3d"
   | "electronics_studio"

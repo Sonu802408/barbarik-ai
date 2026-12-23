@@ -66,6 +66,7 @@ export const SIDEBAR_ITEMS: SidebarNavItem[] = [
   { id: "new_project", label: "New Project", group: "workspace" },
   { id: "projects", label: "My Projects", group: "workspace" },
   { id: "ai_chat", label: "AI Engineering Chat", group: "studios", moduleId: "ai_brain" },
+  { id: "video_studio", label: "Video Cut Studio", group: "studios" },
   { id: "gadget_engine", label: "Gadget Engine", group: "studios", moduleId: "universal_gadget_engine" },
   { id: "studio_3d", label: "3D Design Studio", group: "studios", moduleId: "cad_engineering" },
   { id: "electronics_studio", label: "Electronics Studio", group: "studios", moduleId: "electronics_circuit" },

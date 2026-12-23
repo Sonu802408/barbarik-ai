@@ -30,6 +30,7 @@ import { SettingsView } from "./views/SettingsView";
 import { SimulationLabView } from "./views/SimulationLabView";
 import { Studio3DView } from "./views/Studio3DView";
 import { UniversalGadgetEngineView } from "./views/UniversalGadgetEngineView";
+import { VideoCutStudioView } from "./views/VideoCutStudioView";
 import { WelcomeView } from "./views/WelcomeView";
 
 const ACTIVE_PROJECT_KEY = "barbarik_active_project_id";
@@ -100,6 +101,17 @@ const DashboardShell: React.FC = () => {
       loadProjectDetail(savedId);
     }
   }, [loadProjectsAndActivity, refreshDiagnostics, loadProjectDetail, activeProjectStorageKey]);
+
+  useEffect(() => {
+    const onNavEvent = (ev: Event) => {
+      const custom = ev as CustomEvent<NavSectionId>;
+      if (custom.detail) {
+        setActiveSection(custom.detail);
+      }
+    };
+    window.addEventListener("barbarik:navigate-section", onNavEvent);
+    return () => window.removeEventListener("barbarik:navigate-section", onNavEvent);
+  }, []);
 
   const handleOpenProject = async (projectId: string) => {
     await loadProjectDetail(projectId);
@@ -254,6 +266,8 @@ const DashboardShell: React.FC = () => {
             }}
           />
         );
+      case "video_studio":
+        return <VideoCutStudioView onOpenAiChat={() => setActiveSection("ai_chat")} />;
       case "gadget_engine":
       case "component_library":
         return (

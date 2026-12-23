@@ -1434,4 +1434,25 @@ export const api = {
     request<{ cleaned_files: number; reclaimed_bytes: number }>("/system/storage-cleanup", {
       method: "POST",
     }),
+
+  fetchYouTubeMetadata: (urls: string[]) =>
+    request<{
+      items: Array<{
+        video_id: string;
+        url: string;
+        embed_url: string;
+        thumbnail_url: string;
+        title: string;
+        author: string;
+      }>;
+    }>("/video-studio/metadata", {
+      method: "POST",
+      body: JSON.stringify({ urls }),
+    }),
+
+  exportVideoCutScript: (project: Record<string, unknown>, platform: "windows" | "unix" = "windows") =>
+    request<{ filename: string; script: string }>("/video-studio/export-script", {
+      method: "POST",
+      body: JSON.stringify({ project, platform }),
+    }),
 };

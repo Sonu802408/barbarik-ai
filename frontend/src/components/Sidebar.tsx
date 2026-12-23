@@ -13,6 +13,7 @@ import {
   MessageSquareCode,
   Microchip,
   PlusCircle,
+  Scissors,
   Settings,
 } from "lucide-react";
 import { SIDEBAR_ITEMS } from "../lib/constants";
@@ -33,6 +34,7 @@ const ICON_MAP: Record<NavSectionId, React.ComponentType<{ className?: string }>
   projects: FolderKanban,
   project_workspace: FolderKanban,
   ai_chat: MessageSquareCode,
+  video_studio: Scissors,
   gadget_engine: Cpu,
   studio_3d: Box,
   electronics_studio: Cpu,

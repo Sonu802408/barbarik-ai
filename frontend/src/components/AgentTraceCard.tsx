@@ -17,6 +17,7 @@ import {
 import { api } from "../lib/api";
 import { InlineModel3DViewer } from "./InlineModel3DViewer";
 import { InlinePdfViewer } from "./InlinePdfViewer";
+import { InlineVideoCutStudio } from "./InlineVideoCutStudio";
 import type { AgentPlanStep, AgentToolEvent, AgentTrace, WorkspaceFileEntry } from "../types";
 
 const is3DModelPath = (filePath: string) =>
@@ -26,6 +27,9 @@ const isOutputPdfPath = (filePath: string) => {
   const clean = filePath.trim();
   return /\.pdf$/i.test(clean) && !clean.toLowerCase().startsWith("uploads/");
 };
+
+const isVideoProjectPath = (filePath: string) =>
+  filePath.trim().toLowerCase() === "video_cut_project.json";
 
 interface AgentTraceCardProps {
   trace: AgentTrace;
@@ -213,12 +217,30 @@ export const AgentTraceCard: React.FC<AgentTraceCardProps> = ({
             ...(trace.files_changed || []).filter(isOutputPdfPath),
           ])
         );
+        const videoProjectPaths = Array.from(
+          new Set([
+            ...(trace.media_files || []).map((m) => m.path).filter(isVideoProjectPath),
+            ...(trace.files_changed || []).filter(isVideoProjectPath),
+          ])
+        );
         const flatMedia = (trace.media_files || []).filter(
-          (m) => !is3DModelPath(m.path) && !isOutputPdfPath(m.path)
+          (m) => !is3DModelPath(m.path) && !isOutputPdfPath(m.path) && !isVideoProjectPath(m.path)
         );
 
         return (
           <>
+            {videoProjectPaths.length > 0 && !isStreaming && (
+              <div className="space-y-2 pt-1">
+                {videoProjectPaths.map((path) => (
+                  <InlineVideoCutStudio
+                    key={path}
+                    workspaceId={trace.workspace_id}
+                    filePath={path}
+                  />
+                ))}
+              </div>
+            )}
+
             {pdfPaths.length > 0 && !isStreaming && (
               <div className="space-y-2 pt-1">
                 {pdfPaths.map((path) => (

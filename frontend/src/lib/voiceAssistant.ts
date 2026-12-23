@@ -391,30 +391,100 @@ export function speakAsFemale(
     return;
   }
 
-  const { voice, isHindiLike } = pickBestFemaleVoice(speakable, options?.preferredVoiceURI);
-  const isKnownFemale = voice ? !isMaleVoice(voice.name) : false;
-  const isNeural = voice
-    ? voice.name.toLowerCase().includes("natural") ||
-      voice.name.toLowerCase().includes("online") ||
-      voice.name.toLowerCase().includes("neural") ||
-      voice.name.toLowerCase().includes("google")
-    : false;
+  const { voice: initialVoice, isHindiLike } = pickBestFemaleVoice(
+    speakable,
+    options?.preferredVoiceURI
+  );
   const targetRate = Math.max(0.85, Math.min(1.6, options?.rate ?? 1.18));
 
+  const pickLocalFallbackVoice = (excludeUri?: string): SpeechSynthesisVoice | null => {
+    const all = window.speechSynthesis.getVoices();
+    const localPool = all.filter(
+      (v) => v.localService !== false && !isMaleVoice(v.name) && v.voiceURI !== excludeUri
+    );
+    if (localPool.length > 0) {
+      localPool.sort((a, b) => scoreFemaleVoice(b, isHindiLike) - scoreFemaleVoice(a, isHindiLike));
+      return localPool[0];
+    }
+    const anyFemale = all.filter((v) => !isMaleVoice(v.name) && v.voiceURI !== excludeUri);
+    return anyFemale[0] || null;
+  };
+
+  let activeVoice: SpeechSynthesisVoice | null = initialVoice;
+  let usedFallback = false;
   let index = 0;
   let started = false;
+  let chunkStartTimer: ReturnType<typeof setTimeout> | null = null;
+  let chunkMaxTimer: ReturnType<typeof setTimeout> | null = null;
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
 
-  const speakNext = () => {
-    if (sessionId !== activeSpeechSessionId) return;
-    if (index >= chunks.length) {
-      archiveActiveSpokenText();
-      options?.onEnd?.();
+  const clearTimers = () => {
+    if (chunkStartTimer !== null) {
+      clearTimeout(chunkStartTimer);
+      chunkStartTimer = null;
+    }
+    if (chunkMaxTimer !== null) {
+      clearTimeout(chunkMaxTimer);
+      chunkMaxTimer = null;
+    }
+  };
+
+  const finishSession = () => {
+    clearTimers();
+    if (keepAliveTimer !== null) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
+    archiveActiveSpokenText();
+    speechStartedAt = 0;
+    options?.onEnd?.();
+  };
+
+  // Chrome pauses long SpeechSynthesis utterances (~14s) unless gently resumed periodically
+  keepAliveTimer = setInterval(() => {
+    if (sessionId !== activeSpeechSessionId) {
+      if (keepAliveTimer !== null) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
       return;
     }
-    const utterance = new SpeechSynthesisUtterance(chunks[index]);
-    if (voice) {
-      utterance.voice = voice;
-      utterance.lang = voice.lang || (isHindiLike ? "hi-IN" : "en-IN");
+    try {
+      if (window.speechSynthesis.paused) {
+        window.speechSynthesis.resume();
+      }
+    } catch {
+      // ignore
+    }
+  }, 3500);
+
+  const speakNext = () => {
+    clearTimers();
+    if (sessionId !== activeSpeechSessionId) {
+      if (keepAliveTimer !== null) {
+        clearInterval(keepAliveTimer);
+        keepAliveTimer = null;
+      }
+      return;
+    }
+    if (index >= chunks.length) {
+      finishSession();
+      return;
+    }
+
+    const chunkText = chunks[index];
+    const utterance = new SpeechSynthesisUtterance(chunkText);
+    const isKnownFemale = activeVoice ? !isMaleVoice(activeVoice.name) : false;
+    const isNeural = activeVoice
+      ? activeVoice.name.toLowerCase().includes("natural") ||
+        activeVoice.name.toLowerCase().includes("online") ||
+        activeVoice.name.toLowerCase().includes("neural") ||
+        activeVoice.name.toLowerCase().includes("google")
+      : false;
+
+    if (activeVoice) {
+      utterance.voice = activeVoice;
+      utterance.lang = activeVoice.lang || (isHindiLike ? "hi-IN" : "en-IN");
     } else {
       utterance.lang = isHindiLike ? "hi-IN" : "en-IN";
     }
@@ -422,8 +492,32 @@ export function speakAsFemale(
     utterance.rate = targetRate;
     utterance.volume = 1.0;
 
+    let chunkStarted = false;
+    let settled = false;
+
+    const retryWithLocalVoice = () => {
+      if (settled || sessionId !== activeSpeechSessionId) return;
+      settled = true;
+      clearTimers();
+      usedFallback = true;
+      activeVoice = pickLocalFallbackVoice(activeVoice?.voiceURI);
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+      setTimeout(() => {
+        if (sessionId === activeSpeechSessionId) speakNext();
+      }, 40);
+    };
+
     utterance.onstart = () => {
-      if (sessionId !== activeSpeechSessionId) return;
+      if (settled || sessionId !== activeSpeechSessionId) return;
+      chunkStarted = true;
+      if (chunkStartTimer !== null) {
+        clearTimeout(chunkStartTimer);
+        chunkStartTimer = null;
+      }
       if (!started) {
         started = true;
         speechStartedAt = Date.now();
@@ -431,15 +525,43 @@ export function speakAsFemale(
       }
     };
     utterance.onend = () => {
-      if (sessionId !== activeSpeechSessionId) return;
+      if (settled || sessionId !== activeSpeechSessionId) return;
+      settled = true;
+      clearTimers();
       index += 1;
       speakNext();
     };
     utterance.onerror = () => {
-      if (sessionId !== activeSpeechSessionId) return;
-      archiveActiveSpokenText();
-      options?.onEnd?.();
+      if (settled || sessionId !== activeSpeechSessionId) return;
+      if (!chunkStarted && !usedFallback) {
+        retryWithLocalVoice();
+        return;
+      }
+      settled = true;
+      finishSession();
     };
+
+    // If selected (e.g. online) voice stalls and never starts within 2s, fall back to local OS voice
+    chunkStartTimer = setTimeout(() => {
+      if (!chunkStarted && !settled && sessionId === activeSpeechSessionId) {
+        if (!usedFallback) {
+          retryWithLocalVoice();
+        } else {
+          // Force finish so isSpeaking never stays permanently stuck true
+          settled = true;
+          finishSession();
+        }
+      }
+    }, 2200);
+
+    // Safety ceiling per chunk in case Chrome drops onend
+    chunkMaxTimer = setTimeout(() => {
+      if (!settled && sessionId === activeSpeechSessionId) {
+        settled = true;
+        index += 1;
+        speakNext();
+      }
+    }, Math.max(12000, chunkText.length * 165));
 
     window.speechSynthesis.speak(utterance);
     window.speechSynthesis.resume();
@@ -448,6 +570,9 @@ export function speakAsFemale(
   setTimeout(() => {
     if (sessionId === activeSpeechSessionId) {
       speakNext();
+    } else if (keepAliveTimer !== null) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
     }
   }, 40);
 }

@@ -216,6 +216,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
   const isSendingRef = useRef(false);
   const isSpeakingRef = useRef(false);
   const isListeningRef = useRef(false);
+  const lastMicErrorAtRef = useRef(0);
   const voiceReplyRef = useRef(voiceReplyEnabled);
   const voiceCallRef = useRef(voiceCallActive);
   const voiceLangRef = useRef(voiceLang);
@@ -605,6 +606,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
         }
       },
       onError: (msg, fatal) => {
+        lastMicErrorAtRef.current = Date.now();
         setErrorBanner(msg);
         isListeningRef.current = false;
         setIsListening(false);
@@ -705,11 +707,13 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     };
   }, [isSpeaking, voiceCallActive, streaming, isListening, voiceBlocked]);
 
-  // Continuous Hands-Free Talk loop: auto-listen with steady cooldown so mic never blinks rapidly
+  // Continuous Hands-Free Talk loop: auto-listen with steady cooldown & error backoff
   useEffect(() => {
     if (!voiceCallActive || streaming || busyAction || isSpeaking || isListening || voiceBlocked) {
       return;
     }
+    const elapsedSinceErr = Date.now() - lastMicErrorAtRef.current;
+    const delayMs = elapsedSinceErr < 3000 ? 2500 : 850;
     const timer = setTimeout(() => {
       if (
         voiceCallRef.current &&
@@ -719,7 +723,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
       ) {
         beginListeningRef.current?.();
       }
-    }, 850);
+    }, delayMs);
     return () => clearTimeout(timer);
   }, [voiceCallActive, streaming, busyAction, isSpeaking, isListening, voiceBlocked]);
 
@@ -857,7 +861,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({
     isSendingRef.current = true;
     setStreaming(true);
     setStreamingContent("");
-    setLiveStatus(agentMode ? "Starting autonomous agent..." : "");
+    setLiveStatus(agentMode ? "Starting autonomous agent..." : "Connecting to BARBARIK AI Brain...");
     setLivePlan([]);
     setLiveToolEvents([]);
     streamingContentRef.current = "";

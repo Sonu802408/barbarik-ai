@@ -26,6 +26,7 @@ from app.services.multimodal_research_service import MultimodalResearchService
 from app.services.pdf_studio_service import PdfStudioService
 from app.services.precision_engines import PrecisionEngines
 from app.services.project_service import ProjectService
+from app.services.video_studio_service import VideoStudioService
 from app.services.web_knowledge_service import WebKnowledgeService
 from app.services.workspace_service import WorkspaceService
 
@@ -313,12 +314,58 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "video_studio",
+        "description": "Multi-YouTube Video Cut & Paste Studio. Accepts multiple YouTube URLs, cuts timestamped segments (`start`, `end` like '0:15', '1:20', or seconds), pastes/merges/reorders/splits/updates clips in `video_cut_project.json`, and displays an interactive live timeline + player directly on screen where Boss can preview and control everything manually too.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["set_project", "add_videos", "cut_and_paste", "update_clip", "remove_clip", "split_clip", "reorder_clips", "get_project", "clear"],
+                },
+                "project_name": {"type": "string", "description": "Optional project title"},
+                "video_urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of YouTube video URLs or IDs to add to the source bin",
+                },
+                "clips": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "video_url": {"type": "string", "description": "YouTube URL, video ID, or 1-based source index like '1', '2'"},
+                            "start": {"type": "string", "description": "Start timestamp e.g. '0:15' or '15'"},
+                            "end": {"type": "string", "description": "End timestamp e.g. '0:45' or '45'"},
+                            "label": {"type": "string", "description": "Short clip label"},
+                        },
+                    },
+                    "description": "Cut segments to paste in order onto the timeline",
+                },
+                "replace": {"type": "boolean", "description": "Replace existing clips instead of appending (default false)"},
+                "clip_index": {"type": "integer", "description": "1-based clip index for update_clip / remove_clip / split_clip"},
+                "clip_id": {"type": "string", "description": "Clip ID if known"},
+                "start": {"type": "string", "description": "New start timestamp for update_clip"},
+                "end": {"type": "string", "description": "New end timestamp for update_clip"},
+                "label": {"type": "string", "description": "New label for update_clip"},
+                "split_at": {"type": "string", "description": "Timestamp inside clip where split_clip cuts into two parts"},
+                "order": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "New 1-based ordering of clips for reorder_clips e.g. [2, 1, 3]",
+                },
+            },
+            "required": ["action"],
+        },
+    },
 ]
 
 _TOOL_INTENT_RE = re.compile(
     r"(\d+\s*[\+\-\*\/\^%]\s*\d+|"
     r"\b(calculate|calc|solve|equation|derivative|integrate|convert|emi|loan|gst|tax|roi|cagr|npv|break[- ]?even|"
     r"ohm|resistor|capacitor|subnet|cidr|molar|chemistry|physics|forecast|csv|json|sql|database|query|pdf|pdfs|merge|combine|align|pack|trim|watermark|advertisement|ad|banner|print|pages|page|jodo|mila|bache|space|"
+    r"youtube|youtu\.be|youtuve|video|videos|cut|cutting|cuting|paste|pest|clip|clips|timeline|shorts|reel|kaat|kat|jod|"
     r"search|google|internet|online|website|webpage|url|http|weather|mausam|temperature|paper|arxiv|seo|"
     r"html|css|react|python|node|javascript|code|script|debug|test|api|security|scan|vulnerability|"
     r"file|folder|directory|workspace|read|write|edit|create|build|generate|make|banao|bana|"
@@ -478,6 +525,11 @@ def _summarize_tool_result(name: str, result: Dict[str, Any], ok: bool) -> str:
             f"Merged {result.get('source_files_count', 0)} PDFs ({result.get('source_pages_total', 0)} -> "
             f"{result.get('output_pages_total', 0)} pages, saved {result.get('pages_saved', 0)}) -> {result.get('path', 'merged.pdf')}"
         )
+    if name == "video_studio":
+        return (
+            f"Video Cut Studio: {result.get('sources_count', 0)} video(s), "
+            f"{result.get('clips_count', 0)} pasted clip(s) ({result.get('total_duration_label', '00:00')})"
+        )
     return "Completed"
 
 
@@ -580,9 +632,10 @@ class AgentBrainService:
                 return res, True
 
             def _track_media(rel_path: str, action_label: str) -> None:
-                if rel_path.lower().endswith(
+                lower_path = rel_path.lower()
+                if lower_path.endswith(
                     (".png", ".jpg", ".jpeg", ".svg", ".wav", ".pdf", ".obj", ".stl", ".glb", ".gltf")
-                ):
+                ) or lower_path == "video_cut_project.json":
                     if not any(m.get("path") == rel_path for m in media_files):
                         media_files.append({"path": rel_path, "action": action_label})
 
@@ -896,6 +949,30 @@ class AgentBrainService:
                     if res["path"] not in files_changed:
                         files_changed.append(res["path"])
                     _track_media(res["path"], "pdf_merge")
+                return res, True
+
+            # --- 12. YouTube Cut & Paste Video Studio ---
+            if name == "video_studio":
+                res = await VideoStudioService.apply_action(
+                    user_id=user.id,
+                    workspace_id=workspace_id,
+                    action=str(args.get("action") or "get_project"),
+                    project_name=args.get("project_name"),
+                    video_urls=list(args.get("video_urls") or []) or None,
+                    clips=list(args.get("clips") or []) or None,
+                    replace=bool(args.get("replace", False)),
+                    clip_index=args.get("clip_index"),
+                    clip_id=args.get("clip_id"),
+                    start=args.get("start"),
+                    end=args.get("end"),
+                    label=args.get("label"),
+                    split_at=args.get("split_at"),
+                    order=list(args.get("order") or []) or None,
+                )
+                if res.get("path"):
+                    if res["path"] not in files_changed:
+                        files_changed.append(res["path"])
+                    _track_media(res["path"], "video_project")
                 return res, True
 
             return {"error": f"Unknown tool '{name}'"}, False
